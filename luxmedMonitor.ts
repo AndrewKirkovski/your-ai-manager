@@ -211,14 +211,18 @@ async function processMonitoring(config: LuxmedMonitoringConfig, search:typeof l
         return;
     }
 
+    let searching = false;
+    let processing = false;
     try {
         // Search with broad params — filtering happens client-side
         if(smart) {
             const policy=smartStore.policy(config.userId);
-            if(!policy||policy.state!=='confirmed'||policy.holdToken){smartStore.status(config.id,'Availability needs review or confirmation');return;}
-            const issue=await smartBooking.readiness();if(issue){smartStore.status(config.id,issue);return;}
-            if(config.autobook){const legacy=await smartBooking.legacyMonitorIssue(config.accountId);if(legacy){smartStore.status(config.id,legacy);return;}}
+            if(!policy||policy.state!=='confirmed'||policy.holdToken){smartStore.issue(config.id,'Расписание ждёт проверки или подтверждения.');return;}
+            const issue=await smartBooking.readiness();if(issue){smartStore.issue(config.id,issue);return;}
+            if(config.autobook){const legacy=await smartBooking.legacyMonitorIssue(config.accountId);if(legacy){smartStore.issue(config.id,legacy);return;}}
         }
+        if (smart) smartStore.searchResult(config.id, null);
+        searching = true;
         const terms = await search(config.accountId, {
             cityId: config.cityId,
             serviceId: config.serviceId,
@@ -227,11 +231,15 @@ async function processMonitoring(config: LuxmedMonitoringConfig, search:typeof l
             timeFrom: config.timeFrom,
             timeTo: config.timeTo,
         });
+        searching = false;
 
         updateLuxmedMonitoringLastCheck(config.id);
         if(smart) {
+            processing = true;
             const result=await smartBooking.process(config,terms);
             smartStore.status(config.id,result.message);
+            if (result.retryAfterMs) smartStore.db.prepare('UPDATE luxmed_smart_monitors SET next_check=? WHERE monitoring_id=?')
+                .run(Date.now() + result.retryAfterMs, config.id);
             if(result.state==='retryable_failure') {
                 recordEvent('luxmed_monitor_failed', 'warn', { userId: config.userId, ref: config.id, data: { operation: 'smart_booking', error: result.message } });
                 smartStore.monitorFailure(config.id, result.message, intervalMs);
@@ -314,6 +322,9 @@ async function processMonitoring(config: LuxmedMonitoringConfig, search:typeof l
         const errMsg = err instanceof Error ? err.message : String(err);
         recordEvent('luxmed_monitor_failed', 'error', { userId: config.userId, ref: config.id, data: { operation: 'monitor', error: errMsg } });
         if(smart) {
+            if (isLuxmedAuthFailure(err)) smartStore.issue(config.id, 'Ошибка авторизации LuxMed. Обнови логин и пароль.');
+            else if (err instanceof LuxmedApiError || searching) smartStore.issue(config.id, 'Сервис LuxMed недоступен. Повторю проверку позже.');
+            else if (!processing || !smartStore.enrollment(config.id)?.issue) smartStore.issue(config.id, errMsg);
             smartStore.monitorFailure(config.id, 'Не удалось проверить LuxMed. Повторю позже.', intervalMs,
                 err instanceof LuxmedApiError&&Number.isFinite(err.retryAfterMs)?err.retryAfterMs!:0);
         }

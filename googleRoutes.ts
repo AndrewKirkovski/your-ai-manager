@@ -2,20 +2,19 @@ import type { TravelQuery, TravelEstimate } from './luxmedAvailability';
 
 const seconds = (value: unknown): number => typeof value === 'string' && /^\d+(\.\d+)?s$/.test(value) ? Number(value.slice(0, -1)) : NaN;
 const point = (p: TravelQuery['from']) => ({ location: { latLng: { latitude: p.lat, longitude: p.lng } } });
-export function providerStreetMatches(clinicLabel: string, resolvedAddress: string): boolean {
-    const street = (value: string): string | null => {
-        const segment = value.split(',')[0].split(/\s[-–]\s/).at(-1) || '';
-        const words = segment.normalize('NFD').replace(/\p{M}/gu, '').toLocaleLowerCase()
-            .match(/[a-z]+|\d+[a-z]?/g) || [];
-        const number = words.findIndex((word, index) => index > 0 && /^\d+[a-z]?$/.test(word));
-        if (number < 1 || number !== words.length - 1) return null;
-        const name = words.slice(0, number).filter((word, index) => index !== 0 || !['ul', 'al', 'aleja', 'plac', 'pl', 'osiedle', 'os'].includes(word));
-        return name.length && name.every(word => /^[a-z]{2,}$/.test(word)) ? `${name.join(' ')}:${words[number]}` : null;
-    };
-    const addressSegments = resolvedAddress.split(',');
-    if (addressSegments.slice(1).some(segment => street(segment))) return false;
-    const expected = street(clinicLabel), resolved = street(addressSegments[0]);
-    return !!expected && expected === resolved;
+export interface AddressComponent { long_name: string; types: string[]; }
+export function providerStreetMatches(clinicLabel: string, components: AddressComponent[] = []): boolean {
+    const normalize = (value: string) => value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/ł/g, 'l');
+    const route = (value: string) => normalize(value).replace(/^(?:(?:al|ul|pl|os)\.\s*|(?:al|aleja|aleje|ul|ulica|pl|plac|os|osiedle)\s+)/u, '')
+        .replace(/[^a-z0-9]+/g, ' ').trim();
+    const number = (value: string) => normalize(value).split('/')[0].trim();
+    const routes = components.filter(c => c.types.includes('route'));
+    const numbers = components.filter(c => c.types.includes('street_number'));
+    if (routes.length !== 1 || numbers.length !== 1) return false;
+    const segment = clinicLabel.split(',')[0].split(/\s[-–]\s/).at(-1)?.trim() || '';
+    const expected = /^(.*?)\s+(\d+[a-z]?(?:\/\d+[a-z]?)?)$/i.exec(segment);
+    return !!expected && !!route(expected[1]) && route(expected[1]) === route(routes[0].long_name)
+        && number(expected[2]) === number(numbers[0].long_name);
 }
 export function providerCityMatches(cityName: string, resolvedAddress: string): boolean {
     const normalize = (value: string) => value.normalize('NFD').replace(/\p{M}/gu, '')
@@ -44,7 +43,7 @@ export async function computeGoogleRoute(q: TravelQuery, options: { apiKey?: str
         const response = await request('https://routes.googleapis.com/directions/v2:computeRoutes', {
             method: 'POST', headers: {
                 'Content-Type': 'application/json', 'X-Goog-Api-Key': key,
-                'X-Goog-FieldMask': 'routes.duration,routes.distanceMeters,routes.legs.steps.staticDuration,routes.legs.steps.travelMode,routes.legs.steps.transitDetails.stopDetails,fallbackInfo'
+                'X-Goog-FieldMask': 'routes.duration,routes.distanceMeters,routes.legs.steps.staticDuration,routes.legs.steps.travelMode,routes.legs.steps.transitDetails.stopDetails,routes.legs.steps.transitDetails.transitLine,fallbackInfo'
             },
             body: JSON.stringify(body), signal: AbortSignal.timeout(1500),
         });
@@ -75,7 +74,7 @@ export async function computeGoogleRoute(q: TravelQuery, options: { apiKey?: str
         if (first < 0) {
             if (!steps.length || steps.some((s: any) => s.travelMode !== 'WALK')) return base;
             const start = q.kind === 'arrive' ? q.at - duration * 1000 : q.at;
-            return { ...base, status: 'ok', departure: start, arrival: start + duration * 1000, durationSeconds: duration, distanceMeters: r.distanceMeters, fetchedAt: now() };
+            return { ...base, status: 'ok', departure: start, arrival: start + duration * 1000, durationSeconds: duration, distanceMeters: r.distanceMeters, fetchedAt: now(), transitLegs: [{ mode: 'WALK', line: '' }] };
         }
         const before = steps.slice(0, first).reduce((sum: number, s: any) => sum + seconds(s.staticDuration), 0);
         const after = steps.slice(last + 1).reduce((sum: number, s: any) => sum + seconds(s.staticDuration), 0);
@@ -85,13 +84,18 @@ export async function computeGoogleRoute(q: TravelQuery, options: { apiKey?: str
         // the first and last stop times. Preserve that time before departure.
         const start = Math.min(walkedStart, end - duration * 1000);
         if (!Number.isFinite(start) || !Number.isFinite(end) || end < start || (q.kind === 'depart' && start < q.at) || (q.kind === 'arrive' && end > q.at)) return base;
-        return { ...base, status: 'ok', departure: start, arrival: end, durationSeconds: Math.max(duration, (end - (q.kind === 'depart' ? q.at : start)) / 1000), distanceMeters: r.distanceMeters, fetchedAt: now() };
+        const transitLegs = steps.filter((s: any) => s.transitDetails).map((s: any) => ({
+            mode: typeof s.transitDetails.transitLine?.vehicle?.type === 'string' ? s.transitDetails.transitLine.vehicle.type : 'OTHER',
+            line: typeof s.transitDetails.transitLine?.nameShort === 'string' ? s.transitDetails.transitLine.nameShort
+                : typeof s.transitDetails.transitLine?.name === 'string' ? s.transitDetails.transitLine.name : '',
+        }));
+        return { ...base, status: 'ok', departure: start, arrival: end, durationSeconds: Math.max(duration, (end - (q.kind === 'depart' ? q.at : start)) / 1000), distanceMeters: r.distanceMeters, fetchedAt: now(), transitLegs };
     }
     return verifiedTaxi || base;
 }
 
 /** Require one unambiguous street address before adding a new location. */
-export async function resolveStreetAddress(address: string, request: typeof fetch = fetch): Promise<{ address: string; lat: number; lng: number } | null> {
+export async function resolveStreetAddress(address: string, request: typeof fetch = fetch): Promise<{ address: string; lat: number; lng: number; addressComponents: AddressComponent[] } | null> {
     const key = process.env.GOOGLE_MAPS_API_KEY;
     if (!key) throw new Error('Google Maps is not configured.');
     const response = await request(`https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(address)}&key=${encodeURIComponent(key)}&language=pl`, { signal: AbortSignal.timeout(2000) });
@@ -99,8 +103,11 @@ export async function resolveStreetAddress(address: string, request: typeof fetc
     const data = await response.json() as any;
     if (data.status !== 'OK' || data.results?.length !== 1) return null;
     const r = data.results[0];
-    if (r.partial_match || !r.address_components?.some((c: any) => c.types?.includes('street_number'))) return null;
+    if (r.partial_match || typeof r.formatted_address !== 'string' || !Array.isArray(r.address_components)
+        || !r.address_components.every((c: any) => typeof c.long_name === 'string' && Array.isArray(c.types) && c.types.every((t: unknown) => typeof t === 'string'))
+        || !r.address_components.some((c: AddressComponent) => c.types.includes('route'))
+        || !r.address_components.some((c: AddressComponent) => c.types.includes('street_number'))) return null;
     const lat = r.geometry?.location?.lat, lng = r.geometry?.location?.lng;
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-    return { address: r.formatted_address, lat, lng };
+    return { address: r.formatted_address, lat, lng, addressComponents: r.address_components };
 }

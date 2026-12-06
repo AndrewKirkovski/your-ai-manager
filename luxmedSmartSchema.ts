@@ -2,6 +2,8 @@ import type Database from 'better-sqlite3';
 
 export function applySmartHoldMigrations(db: Database.Database): void {
     for (const [table, columns] of [
+        ['luxmed_smart_monitors', [['last_check_at', 'INTEGER'], ['last_result', 'TEXT'], ['issue', 'TEXT']]],
+        ['luxmed_smart_places', [['address_components', 'TEXT']]],
         ['luxmed_availability', [['hold_at', 'INTEGER'], ['confirmation_message_id', 'INTEGER']]],
         ['luxmed_notification_outbox', [['reply_markup', 'TEXT']]],
         ['luxmed_cancellation_reviews', [['first_missing_at', 'INTEGER'], ['last_present_at', 'INTEGER'],
@@ -60,11 +62,12 @@ CREATE TABLE IF NOT EXISTS luxmed_smart_monitors (
     state TEXT NOT NULL DEFAULT 'draft', status TEXT NOT NULL DEFAULT 'When can you book?',
     next_check INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
     desired_autobook INTEGER, confirmed_fingerprint TEXT,
-    confirmed_provider_fingerprint TEXT, confirmed_clinic_fingerprint TEXT
+    confirmed_provider_fingerprint TEXT, confirmed_clinic_fingerprint TEXT,
+    last_check_at INTEGER, last_result TEXT, issue TEXT
 );
 CREATE TABLE IF NOT EXISTS luxmed_smart_places (
     user_id INTEGER NOT NULL, id TEXT NOT NULL, revision TEXT NOT NULL,
-    address TEXT NOT NULL, lat REAL NOT NULL, lng REAL NOT NULL,
+    address TEXT NOT NULL, lat REAL NOT NULL, lng REAL NOT NULL, address_components TEXT,
     PRIMARY KEY(user_id, id)
 );
 CREATE TABLE IF NOT EXISTS luxmed_smart_clinic_bindings (

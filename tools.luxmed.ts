@@ -17,15 +17,6 @@ import {
     getUserAddress, saveUserAddress, getLuxmedClinicByName, saveLuxmedClinic,
 } from './userStore';
 
-async function validateServiceId(accountId: number, serviceId: number): Promise<string | null> {
-    try {
-        return uniqueServiceName(await luxmedGetServices(accountId), serviceId) ? null
-            : `Service ID ${serviceId} is missing or ambiguous in LuxMed. Use LuxmedListServices to choose the correct ID.`;
-    } catch {
-        return 'Could not verify the LuxMed service. Try again when the provider dictionary is available.';
-    }
-}
-
 function requireAccount(userId: number): number {
     const accountId = getLuxmedAccountId(userId);
     if (!accountId) {
@@ -62,6 +53,7 @@ function formatTerm(term: LuxmedTerm, index: number): string {
 const lastSearchResults = new Map<number, {
     accountId: number;
     terms: LuxmedTerm[];
+    serviceNames: Map<number, string | null>;
     cityId: number;
     expiresAt: number;
     context: string;
@@ -161,10 +153,14 @@ export const LuxmedSearchSlots: Tool = {
             return { success: false, message: 'City not specified and no default city in preferences. Use LuxmedListCities to find the city ID, or set a default with LuxmedSetPreferences.' };
         }
 
-        const validationError = await validateServiceId(accountId, args.service_id);
-        if (validationError) {
-            return { success: false, message: validationError };
+        let services: Awaited<ReturnType<typeof luxmedGetServices>>;
+        try {
+            services = await luxmedGetServices(accountId);
+        } catch {
+            return { success: false, message: 'Could not verify the LuxMed service. Try again when the provider dictionary is available.' };
         }
+        if (!uniqueServiceName(services, args.service_id))
+            return { success: false, message: `Service ID ${args.service_id} is missing or ambiguous in LuxMed. Use LuxmedListServices to choose the correct ID.` };
 
         const now = new Date();
         const twoWeeks = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000);
@@ -299,7 +295,9 @@ export const LuxmedSearchSlots: Tool = {
         if (getLuxmedAccountId(args.userId) !== accountId) {
             return { success: false, message: 'LuxMed account changed during search. Search again.' };
         }
-        lastSearchResults.set(args.userId, { accountId, terms: filteredTerms, cityId, context, expiresAt: Date.now() + 5 * 60 * 1000 });
+        const serviceNames = new Map([...new Set(filteredTerms.map(t => t.term.serviceId))]
+            .map(id => [id, uniqueServiceName(services, id)]));
+        lastSearchResults.set(args.userId, { accountId, terms: filteredTerms, serviceNames, cityId, context, expiresAt: Date.now() + 5 * 60 * 1000 });
 
         if (filteredTerms.length === 0) {
             const transitNote = maxTransitMinutes != null ? ` within ${maxTransitMinutes} min transit` : '';
@@ -373,7 +371,7 @@ export const LuxmedBookSlot: Tool = {
         const term = cached.terms[idx];
         const rebookIfExists = args.rebook_if_exists === 'true';
         const t = term.term;
-        const result = await smartBooking.process({id:'manual',userId:args.userId,accountId,serviceId:t.serviceId,serviceName:'Requested appointment',cityId:cached.cityId,cityName:'',clinicIds:[t.clinicId],doctorIds:[t.doctor.id],englishOnly:false,
+        const result = await smartBooking.process({id:'manual',userId:args.userId,accountId,serviceId:t.serviceId,serviceName:cached.serviceNames.get(t.serviceId) || `ID ${t.serviceId}`,cityId:cached.cityId,cityName:'',clinicIds:[t.clinicId],doctorIds:[t.doctor.id],englishOnly:false,
             dateFrom:t.dateTimeFrom.dateTimeTz||t.dateTimeFrom.dateTimeLocal||'',dateTo:t.dateTimeTo.dateTimeTz||t.dateTimeTo.dateTimeLocal||'',timeFrom:'00:00',timeTo:'23:59',autobook:true,rebookIfExists,lastCheck:null,createdAt:new Date().toISOString()},[term],true);
         return {success:result.state==='booked',...result};
     },

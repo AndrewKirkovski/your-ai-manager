@@ -6,7 +6,7 @@ import { DateTime } from 'luxon';
 import { SCHEMA_SQL, INDEXES_SQL, applyColumnMigrations } from '../schema.ts';
 import { validatePolicy, evaluateSlot, busyIntervals, expandRule, zonedTime, usableEstimate, compareFeasible, validBookingTimeRange, type AvailabilityPolicy, type Place, type Slot, type TravelQuery, type TravelEstimate } from '../luxmedAvailability.ts';
 import { TravelCache, profileQueries } from '../luxmedTravel.ts';
-import { computeGoogleRoute, providerStreetMatches, providerCityMatches, resolveStreetAddress } from '../googleRoutes.ts';
+import { computeGoogleRoute, providerStreetMatches, providerCityMatches, resolveStreetAddress, type AddressComponent } from '../googleRoutes.ts';
 import { rankWithJev } from '../luxmedJev.ts';
 import { AccountQueue } from '../luxmedAccountQueue.ts';
 import type { LuxmedMonitoringConfig } from '../userStore.ts';
@@ -30,7 +30,10 @@ const realDateNow = Date.now;
 const fixtureClockOffset = now - realDateNow();
 Date.now = () => realDateNow() + fixtureClockOffset;
 const home: Place = { id: 'home', revision: 'home-v1', address: 'Home', lat: 52, lng: 21 };
-const clinic: Place = { id: 'clinic:1:2', revision: 'clinic-v1', address: 'Testowa 2, Warszawa', lat: 52.1, lng: 21.1 };
+const components = (route: string, number: string): AddressComponent[] => [
+    { long_name: route, types: ['route'] }, { long_name: number, types: ['street_number'] },
+];
+const clinic: Place = { id: 'clinic:1:2', revision: 'clinic-v1', address: 'Testowa 2, Warszawa', lat: 52.1, lng: 21.1, addressComponents: components('Testowa', '2') };
 const school: Place = { id: 'school', revision: 'school-v1', address: 'School', lat: 52.2, lng: 21.2 };
 const places = new Map([home, clinic, school].map(p => [p.id, p]));
 const policy: AvailabilityPolicy = { version: 1, timezone: 'Europe/Warsaw', originLocationId: 'home', windows: [{ weekdays: [1, 2, 3, 4, 5, 6, 7], from: '08:00', to: '20:00' }], commitments: [], unresolved: [], softPreferences: [], maxTransitMinutes: 45, maxTaxiMinutes: 30, preparationConfirmed: false };
@@ -371,6 +374,31 @@ test('ambiguous geocoding never selects its first result', async () => {
     assert.equal(await resolveStreetAddress('Ambiguous', async () => new Response(JSON.stringify({ status: 'OK', results: [{}, {}] }))), null);
     delete process.env.GOOGLE_MAPS_API_KEY;
 });
+test('geocoding components verify compound and numeric street names and persist with the place', async () => {
+    const previous = process.env.GOOGLE_MAPS_API_KEY;
+    process.env.GOOGLE_MAPS_API_KEY = 'fixture';
+    const store = memoryStore();
+    try {
+        for (const [label, route, number] of [['Al. Jerozolimskie 65/79', 'aleja Jerozolimskie', '65'], ['1 Sierpnia 8', '1 Sierpnia', '8']]) {
+            const resolved = await resolveStreetAddress(label, async () => new Response(JSON.stringify({ status: 'OK', results: [{
+                formatted_address: `${route} ${number}, Warszawa`, address_components: components(route, number),
+                geometry: { location: { lat: 52.1, lng: 21.1 } },
+            }] })));
+            assert.ok(resolved);
+            assert.equal(providerStreetMatches(label, resolved.addressComponents), true);
+            const place = store.place(1, clinic.id, resolved.address, resolved.lat, resolved.lng, resolved.addressComponents);
+            store.verifyClinic(1, place.id, label, place.revision);
+            const reopened = new Database(store.db.serialize());
+            try { assert.equal(new SmartBookingStore(reopened).clinicVerified(1, place.id, label, place.revision), true); }
+            finally { reopened.close(); }
+            assert.equal(providerStreetMatches('Inna 8', resolved.addressComponents), false);
+        }
+        assert.equal(await resolveStreetAddress('Missing route', async () => new Response(JSON.stringify({ status: 'OK', results: [{
+            formatted_address: 'Testowa 2', address_components: [{ long_name: '2', types: ['street_number'] }],
+            geometry: { location: { lat: 52, lng: 21 } },
+        }] }))), null);
+    } finally { store.db.close(); if (previous === undefined) delete process.env.GOOGLE_MAPS_API_KEY; else process.env.GOOGLE_MAPS_API_KEY = previous; }
+});
 test('an unverified default origin cannot be confirmed, even if coordinates were saved elsewhere', () => {
     const store = memoryStore();
     const place = store.place(1, home.id, 'Model supplied home', 52, 21);
@@ -394,7 +422,7 @@ test('SaveAddress rejects model-provided coordinates even alongside plausible ad
 });
 test('policy confirmation survives messages but remains revision-bound', () => {
     const store = memoryStore(); for (const p of places.values()) {
-        const saved = store.place(1, p.id, p.address, p.lat, p.lng);
+        const saved = store.place(1, p.id, p.address, p.lat, p.lng, p.addressComponents);
         if (!p.id.startsWith('clinic:')) store.verifyLocation(1, p.id, saved.revision);
     }
     store.draft(1, policy); const a = store.confirmation(1); const first = store.hold(1)!;
@@ -434,7 +462,7 @@ test('reminder rescheduling cannot modify an explicitly linked commitment', () =
 
 function coordinatorFixture() {
     const store = memoryStore(); for (const p of places.values()) {
-        const saved = store.place(1, p.id, p.address, p.lat, p.lng);
+        const saved = store.place(1, p.id, p.address, p.lat, p.lng, p.addressComponents);
         if (!p.id.startsWith('clinic:')) store.verifyLocation(1, p.id, saved.revision);
     }
     store.verifyClinic(1, clinic.id, 'Clinic - Testowa 2', store.places(1).get(clinic.id)!.revision);
@@ -455,6 +483,171 @@ function coordinatorFixture() {
     coordinator.cache = () => cache as any;
     return { store, api, coordinator, term, config, books: () => books };
 }
+
+test('booked and found messages include escaped appointment and decision route details', async t => {
+    const { escapeHtml, safeSend } = await import('../telegramFormat.ts');
+    for (const autobook of [true, false]) await t.test(autobook ? 'booked' : 'found', async () => {
+        const f = coordinatorFixture();
+        try {
+            f.config.autobook = autobook;
+            f.config.serviceName = 'Приём <b> & консультация';
+            f.term.term.doctor.name = 'Dr <i> & Kowalski';
+            f.term.term.clinic = 'Clinic <2> & co - Testowa 2';
+            const address = 'Testowa 2, Warszawa & <центр>';
+            const place = f.store.place(1, clinic.id, address, clinic.lat, clinic.lng, components('Testowa', '2'));
+            f.store.verifyClinic(1, place.id, f.term.term.clinic, place.revision);
+            const confirmation = f.store.confirmation(1);
+            assert.equal(f.store.confirm(1, confirmation.token, confirmation.revision), true);
+            f.api.services = async () => [{ id: 6, name: f.config.serviceName }];
+            f.store.db.prepare('UPDATE luxmed_monitorings SET service_name=? WHERE id=?').run(f.config.serviceName, f.config.id);
+            f.store.db.prepare('UPDATE luxmed_smart_monitors SET desired_autobook=?,confirmed_fingerprint=?,confirmed_provider_fingerprint=? WHERE monitoring_id=?')
+                .run(autobook ? 1 : 0, monitorRulesFingerprint(f.config), digest([6, f.config.serviceName, 1, 'Warszawa', []]), f.config.id);
+            f.coordinator.cache(1).lookup = async q => ({ ...estimate(q, 1500, false, Date.now()),
+                transitLegs: q.kind === 'arrive' ? [{ mode: 'TRAM', line: '17<&>' }, { mode: 'BUS', line: '128' }]
+                    : [{ mode: 'SUBWAY', line: 'M1' }] });
+            assert.equal((await f.coordinator.process(f.config, [f.term])).state, autobook ? 'booked' : 'notified');
+            const { message } = f.store.db.prepare('SELECT message FROM luxmed_notification_outbox WHERE id LIKE ?')
+                .get(autobook ? 'booked:%' : 'candidate:%') as { message: string };
+            const start = DateTime.fromMillis(slotFromTerm(f.term, 1).start, { zone: 'Europe/Warsaw' });
+            const lines = message.split('\n');
+            assert.ok(lines.includes('Услуга: Приём &lt;b&gt; &amp; консультация. Врач: Dr &lt;i&gt; &amp; Kowalski.'));
+            assert.ok(lines.includes('Клиника: Clinic &lt;2&gt; &amp; co - Testowa 2. Адрес: Testowa 2, Warszawa &amp; &lt;центр&gt;.'));
+            assert.ok(lines.includes(`Когда: ${start.setLocale('ru').toFormat('cccc dd.MM.yyyy HH:mm')} (Варшава).`));
+            assert.ok(lines.includes(`Выходить не позже ${start.minus({ minutes: 35 }).toFormat('HH:mm')}.`));
+            assert.ok(lines.includes('Туда: трамвай 17&lt;&amp;&gt; → автобус 128.'));
+            assert.ok(lines.includes(`Обратно: ${start.plus({ minutes: 65 }).toFormat('HH:mm')}. Маршрут: метро M1.`));
+            assert.ok(lines.includes(`<a href="${escapeHtml(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(address)}`)}">Клиника на Google Maps</a>`));
+            assert.equal(lines.includes('Бронь: 77.'), autobook);
+            assert.equal(f.books(), autobook ? 1 : 0);
+            const delivered: { text: string; options: any }[] = [];
+            await f.store.deliver((userId, text) => safeSend({ sendMessage: async (_id: number, text: string, options: any) => {
+                delivered.push({ text, options }); return { message_id: 1 };
+            } } as any, userId, text));
+            assert.equal(delivered.length, 1);
+            assert.equal(delivered[0].options.parse_mode, 'HTML');
+            assert.match(delivered[0].text, /трамвай 17&lt;&amp;&gt; → автобус 128/);
+            assert.doesNotMatch(delivered[0].text, /<i>|<центр>|<2>/);
+        } finally { f.store.db.close(); }
+    });
+});
+
+test('search results distinguish no slots, rejected slots and a blocking hold in both status views', async () => {
+    const { luxmedStatus, luxmedStatusText } = await import('../luxmedStatus.ts');
+    const f = coordinatorFixture();
+    try {
+        await f.coordinator.process(f.config, []);
+        assert.deepEqual(JSON.parse(f.store.enrollment('m1')!.last_result!), { slots: 0, fitting: 0, reasons: {} });
+        assert.equal(f.store.enrollment('m1')!.issue, null);
+        assert.match(luxmedStatusText(1, f.store), /LuxMed показал 0 слотов/);
+        const day = f.config.dateFrom.slice(0, 10);
+        const terms = Array.from({ length: 12 }, (_, i) => {
+            const term = structuredClone(f.term);
+            term.term.scheduleId = 100 + i;
+            const start = DateTime.fromISO(`${day}T09:00:00`, { zone: 'Europe/Warsaw' }).plus({ minutes: i < 9 ? i * 30 : 12 * 60 });
+            term.term.dateTimeFrom.dateTimeLocal = start.toFormat("yyyy-MM-dd'T'HH:mm:ss");
+            term.term.dateTimeTo.dateTimeLocal = start.plus({ minutes: 30 }).toFormat("yyyy-MM-dd'T'HH:mm:ss");
+            return term;
+        });
+        f.coordinator.cache(1).lookup = async q => estimate(q, 90 * 60, false, Date.now());
+        await f.coordinator.process(f.config, terms);
+        const expected = { slots: 12, fitting: 0, reasons: { outside_hours: 3, too_far: 9 } };
+        const row = f.store.enrollment('m1')!;
+        assert.deepEqual(JSON.parse(row.last_result!), expected);
+        assert.equal(row.issue, null);
+        const status = luxmedStatus(1, f.store).monitors[0];
+        assert.deepEqual(status.lastResult, expected);
+        assert.equal(status.lastCheckAt, row.last_check_at);
+        assert.ok(status.lastCheckAt! <= Date.now());
+        assert.match(luxmedStatusText(1, f.store), /12 слотов, ни один не подходит: 3 вне доступных часов, 9 слишком далеко/);
+        f.store.hold(1);
+        await f.coordinator.process(f.config, terms);
+        assert.match(f.store.enrollment('m1')!.issue!, /Availability/);
+        assert.ok(luxmedStatus(1, f.store).monitors[0].issue);
+        assert.match(luxmedStatusText(1, f.store), /Проблема:.*подтвердить/);
+    } finally { f.store.db.close(); }
+});
+
+test('search reuses exact routes already fetched through the booking cache', async () => {
+    const f = coordinatorFixture();
+    const old = { fetch: globalThis.fetch, key: process.env.GOOGLE_MAPS_API_KEY, permitted: process.env.GOOGLE_ROUTES_CACHE_PERMITTED };
+    let requests = 0;
+    process.env.GOOGLE_MAPS_API_KEY = 'fixture'; process.env.GOOGLE_ROUTES_CACHE_PERMITTED = 'true';
+    const coordinator = new SmartBookingCoordinator(f.store, f.api, () => null);
+    const cache = coordinator.cache(1);
+    cache.warm = () => {};
+    globalThis.fetch = async (url, init) => {
+        assert.equal(String(url), 'https://routes.googleapis.com/directions/v2:computeRoutes'); requests++;
+        const body = JSON.parse(init!.body as string);
+        const arrival = body.arrivalTime ? Date.parse(body.arrivalTime) - 10 * 60000 : Date.parse(body.departureTime) + 10 * 60000;
+        return new Response(JSON.stringify({ routes: [{ duration: '600s', distanceMeters: 2000, legs: [{ steps: [{ travelMode: 'TRANSIT',
+            transitDetails: { stopDetails: { departureTime: new Date(arrival - 600000).toISOString(), arrivalTime: new Date(arrival).toISOString() },
+                transitLine: { nameShort: '17', vehicle: { type: 'TRAM' } } } }] }] }] }));
+    };
+    try {
+        assert.equal(coordinator.cache(1), cache);
+        assert.notEqual(coordinator.cache(2), cache);
+        const journey = await evaluateSlot(slotFromTerm(f.term, 1), policy, f.store.places(1), [], q => coordinator.cache(1).lookup(q));
+        assert.ok(journey); assert.equal(requests, 2);
+        const result = await coordinator.inspect(f.config, [f.term]);
+        assert.equal(result.candidates.length, 1);
+        assert.equal(requests, 2);
+        assert.ok(result.candidates[0].legs.every(leg => leg.cached));
+        assert.deepEqual(result.candidates[0].legs[0].transitLegs, [{ mode: 'TRAM', line: '17' }]);
+    } finally {
+        globalThis.fetch = old.fetch;
+        if (old.key === undefined) delete process.env.GOOGLE_MAPS_API_KEY; else process.env.GOOGLE_MAPS_API_KEY = old.key;
+        if (old.permitted === undefined) delete process.env.GOOGLE_ROUTES_CACHE_PERMITTED; else process.env.GOOGLE_ROUTES_CACHE_PERMITTED = old.permitted;
+        f.store.db.close();
+    }
+});
+
+test('a cancellation receipt blocks booking separately from an empty search result', async () => {
+    const { luxmedStatus, luxmedStatusText } = await import('../luxmedStatus.ts');
+    const f = coordinatorFixture();
+    try {
+        f.store.cancellationReview(1, 88, slotFromTerm(f.term, 1).start, true);
+        await f.coordinator.process(f.config, []);
+        const status = luxmedStatus(1, f.store).monitors[0];
+        assert.deepEqual(status.lastResult, { slots: 0, fitting: 0, reasons: {} });
+        assert.match(status.issue!, /cancellation/);
+        assert.match(luxmedStatusText(1, f.store), /LuxMed показал 0 слотов\.[\s\S]*Проблема: Отмена брони LuxMed ждёт проверки/);
+        assert.equal(f.books(), 0);
+    } finally { f.store.db.close(); }
+});
+
+test('L5 migrations preserve existing monitors and addresses and run twice safely', () => {
+    const f = coordinatorFixture();
+    try {
+        f.store.db.exec(`ALTER TABLE luxmed_smart_monitors DROP COLUMN last_check_at;
+            ALTER TABLE luxmed_smart_monitors DROP COLUMN last_result;
+            ALTER TABLE luxmed_smart_monitors DROP COLUMN issue;
+            ALTER TABLE luxmed_smart_places DROP COLUMN address_components;`);
+        applyColumnMigrations(f.store.db); applyColumnMigrations(f.store.db);
+        const row = f.store.enrollment('m1')!;
+        assert.equal(row.state, 'active');
+        assert.equal(row.last_check_at, null); assert.equal(row.last_result, null); assert.equal(row.issue, null);
+        assert.equal(f.store.places(1).get(clinic.id)!.address, clinic.address);
+        assert.equal(f.store.places(1).get(clinic.id)!.addressComponents, undefined);
+    } finally { f.store.db.close(); }
+});
+
+test('an L4 selected clinic is reverified with components before booking without losing enrollment', async () => {
+    const f = coordinatorFixture();
+    selectFixtureClinics(f, [2]);
+    f.store.db.prepare('UPDATE luxmed_smart_places SET address_components=NULL WHERE user_id=1').run();
+    let resolutions = 0;
+    const coordinator = new SmartBookingCoordinator(f.store, { ...f.api, resolve: async () => {
+        resolutions++;
+        return { address: clinic.address, lat: clinic.lat, lng: clinic.lng, addressComponents: components('Testowa', '2') };
+    } }, () => null);
+    coordinator.cache = f.coordinator.cache;
+    try {
+        assert.equal((await coordinator.process(f.config, [f.term])).state, 'booked');
+        assert.equal(resolutions, 1);
+        assert.equal(f.books(), 1);
+        assert.deepEqual(f.store.places(1).get(clinic.id)!.addressComponents, components('Testowa', '2'));
+    } finally { f.store.db.close(); }
+});
 test('ambiguous and nonexistent local-only LuxMed slot times are excluded', () => {
     const f = coordinatorFixture();
     const spring = structuredClone(f.term);
@@ -642,7 +835,7 @@ test('explicit clinic preview requires verified identity and replaces confirmati
     try {
         await assert.rejects(preview(), /selected exact clinic ID has no provider-verified name and street address/);
         assert.equal(sent.length, 0);
-        const clinicPlace = store.place(userId, 'clinic:1:2', 'Testowa 2, Warszawa', 52.1, 21.1);
+        const clinicPlace = store.place(userId, 'clinic:1:2', 'Testowa 2, Warszawa', 52.1, 21.1, components('Testowa', '2'));
         store.verifyClinic(userId, clinicPlace.id, 'Clinic - Testowa 2', clinicPlace.revision);
         assert.equal((await preview() as any).success, true);
         assert.match(sent.join('\n'), /<b>что ищу:<\/b> Visit, Warszawa, только клиника: Clinic - Testowa 2/);
@@ -751,7 +944,7 @@ test('preview is Telegram HTML, escapes provider text and lists legacy automatic
         serviceId: 6, serviceName: 'Wrong display label', cityId: 1, cityName: 'Warszawa', clinicIds: [2], doctorIds: null,
         englishOnly: true, dateFrom: `${future}T00:00:00`, dateTo: `${future}T23:59:59`, timeFrom: '08:00',
         timeTo: '20:00', autobook: true, rebookIfExists: false });
-    const clinicPlace = store.place(userId, 'clinic:1:2', 'Testowa 2, Warszawa', 52.1, 21.1);
+    const clinicPlace = store.place(userId, 'clinic:1:2', 'Testowa 2, Warszawa', 52.1, 21.1, components('Testowa', '2'));
     store.verifyClinic(userId, clinicPlace.id, 'Clinic <2> & co - Testowa 2', clinicPlace.revision);
     const sent: { text: string; options: any }[] = [];
     initSmartBookingTools({ on: () => { }, answerCallbackQuery: async () => { },
@@ -1279,6 +1472,54 @@ test('chat booking cannot use the legacy direct endpoint without confirmed avail
     const result = await LuxmedBookSlot.execute({ userId, slot_index: 1 });
     assert.equal(result.success, false);
     assert.match(result.message, /Confirm your LuxMed availability and travel rules/);
+});
+test('manual booked messages use the searched service name or the returned service ID', async t => {
+    const { LuxmedSearchSlots } = await import('../tools.luxmed.ts');
+    const { smartBooking } = await import('../luxmedSmartBooking.ts');
+    for (const known of [true, false]) await t.test(known ? 'known service name' : 'unknown service ID', async () => {
+        const f = coordinatorFixture();
+        const store = new SmartBookingStore(globalDb);
+        const userId = known ? 78102 : 78103;
+        const serviceName = 'Приём <врача> & консультация';
+        const oldFetch = globalThis.fetch, oldProcess = smartBooking.process;
+        const requests: string[] = [];
+        globalDb.prepare('INSERT INTO users(user_id) VALUES (?)').run(userId);
+        saveLuxmedAccount(userId, userId, 'manual-message-fixture');
+        for (const p of [home, clinic]) {
+            const saved = store.place(userId, p.id, p.address, p.lat, p.lng, p.addressComponents);
+            if (p.id === home.id) store.verifyLocation(userId, p.id, saved.revision);
+            else store.verifyClinic(userId, p.id, f.term.term.clinic!, saved.revision);
+        }
+        store.draft(userId, policy);
+        const confirmation = store.confirmation(userId);
+        assert.ok(store.confirm(userId, confirmation.token, confirmation.revision));
+        f.term.term.serviceId = known ? 6 : 123;
+        const coordinator = new SmartBookingCoordinator(store, f.api, () => null);
+        coordinator.cache = f.coordinator.cache;
+        smartBooking.process = coordinator.process.bind(coordinator);
+        globalThis.fetch = async url => {
+            const path = new URL(String(url)).pathname;
+            requests.push(path);
+            const data = path.endsWith('/services') ? [{ id: 1, name: 'Группа', children: [{ id: 6, name: serviceName }] }]
+                : path.endsWith('/terms/search') ? [f.term] : undefined;
+            assert.ok(data, `Unexpected simulated sidecar request: ${path}`);
+            return new Response(JSON.stringify({ success: true, data }));
+        };
+        try {
+            const search = await LuxmedSearchSlots.execute({ userId, service_id: 6, city_id: 1,
+                date_from: f.config.dateFrom, date_to: f.config.dateTo });
+            assert.equal(search.success, true);
+            const searchRequests = requests.length;
+            assert.equal((await LuxmedBookSlot.execute({ userId, slot_index: 1 })).success, true);
+            assert.equal(requests.length, searchRequests, 'booking does not request the service dictionary');
+            assert.equal(requests.filter(path => path.endsWith('/services')).length, 1);
+            const { message } = globalDb.prepare('SELECT message FROM luxmed_notification_outbox WHERE user_id=? AND id LIKE ?')
+                .get(userId, 'booked:%') as { message: string };
+            assert.ok(message.includes(known ? 'Услуга: Приём &lt;врача&gt; &amp; консультация.' : 'Услуга: ID 123.'));
+            assert.doesNotMatch(message, /Requested appointment/);
+            assert.equal(f.books(), 1);
+        } finally { globalThis.fetch = oldFetch; smartBooking.process = oldProcess; f.store.db.close(); }
+    });
 });
 test('missing sidecar attempt record never causes an automatic resubmission', async () => {
     const f = coordinatorFixture(); let submissions = 0;
@@ -1962,7 +2203,7 @@ function selectFixtureClinics(f: ReturnType<typeof coordinatorFixture>, ids: num
 }
 test('route preparation warms only verified clinics used by an active smart monitor', () => {
     const f = coordinatorFixture(); selectFixtureClinics(f, [2]);
-    const other = f.store.place(1, 'clinic:2:9', 'Other 9, Kraków', 50, 19);
+    const other = f.store.place(1, 'clinic:2:9', 'Other 9, Kraków', 50, 19, components('Other', '9'));
     f.store.verifyClinic(1, other.id, 'Clinic - Other 9', other.revision);
     const warmed: string[] = [];
     f.coordinator.cache(1).warm = (from, to) => { warmed.push(`${from.id}->${to.id}`); };
@@ -1976,7 +2217,7 @@ test('route preparation warms only verified clinics used by an active smart moni
 });
 test('unfiltered monitors skip background route warm-up while filtered monitors warm only selected clinics', () => {
     const f = coordinatorFixture();
-    const other = f.store.place(1, 'clinic:1:9', 'Zimna 4, Warszawa', 52.3, 21.3);
+    const other = f.store.place(1, 'clinic:1:9', 'Zimna 4, Warszawa', 52.3, 21.3, components('Zimna', '4'));
     f.store.verifyClinic(1, other.id, 'Other - Zimna 4', other.revision);
     const cache = new TravelCache('1', f.store.db, true, async q => estimate(q));
     const routes: string[] = [];
@@ -2040,7 +2281,7 @@ test('a cold earlier candidate is checked before booking a later verified slot',
     const cache = f.coordinator.cache(1);
     const cold = structuredClone(f.term); cold.term.scheduleId = 9; cold.term.clinicId = 4; cold.term.dateTimeFrom.dateTimeLocal = cold.term.dateTimeFrom.dateTimeLocal!.replace('12:00', '11:00'); cold.term.dateTimeTo.dateTimeLocal = cold.term.dateTimeTo.dateTimeLocal!.replace('12:30', '11:30');
     cold.term.clinic = 'Cold - Zimna 4';
-    f.store.place(1, 'clinic:1:4', 'Zimna 4, Warszawa', 52.3, 21.3);
+    f.store.place(1, 'clinic:1:4', 'Zimna 4, Warszawa', 52.3, 21.3, components('Zimna', '4'));
     f.store.verifyClinic(1, 'clinic:1:4', 'Cold - Zimna 4', f.store.places(1).get('clinic:1:4')!.revision);
     let coldChecks = 0;
     cache.lookup = async q => { if (q.from.id === 'clinic:1:4' || q.to.id === 'clinic:1:4') { coldChecks++; return null; } return estimate(q, 1500, false, Date.now()); };
@@ -2099,12 +2340,13 @@ test('a late exact route is reconsidered when a cold candidate scan resumes', as
     const firstDay = f.config.dateFrom.slice(0, 10);
     const laterDay = DateTime.fromISO(firstDay, { zone: 'Europe/Warsaw' }).plus({ days: 1 }).toISODate()!;
     f.config.dateTo = `${laterDay}T23:59:59`;
-    const terms = Array.from({ length: 5 }, (_, index) => {
+    const terms = Array.from({ length: 13 }, (_, index) => {
         const term = structuredClone(f.term);
-        const hour = 9 + index;
+        const hour = 9 + Math.floor(index / 2), minute = index % 2 ? '30' : '00';
         term.term.scheduleId = 300 + index;
-        term.term.dateTimeFrom.dateTimeLocal = `${firstDay}T${String(hour).padStart(2, '0')}:00:00`;
-        term.term.dateTimeTo.dateTimeLocal = `${firstDay}T${String(hour).padStart(2, '0')}:30:00`;
+        const start = DateTime.fromISO(`${firstDay}T${String(hour).padStart(2, '0')}:${minute}:00`, { zone: 'Europe/Warsaw' });
+        term.term.dateTimeFrom.dateTimeLocal = start.toFormat("yyyy-MM-dd'T'HH:mm:ss");
+        term.term.dateTimeTo.dateTimeLocal = start.plus({ minutes: 30 }).toFormat("yyyy-MM-dd'T'HH:mm:ss");
         return term;
     });
     const later = structuredClone(f.term);
@@ -2192,19 +2434,37 @@ test('an unverified clinic ID and address cannot become a booking route', async 
     f.store.db.close();
 });
 test('a unique geocode must still match the clinic street and number', () => {
-    assert.equal(providerStreetMatches('LX Wrocław - Fabryczna 6', 'Fabryczna 6, Wrocław, Polska'), true);
-    assert.equal(providerStreetMatches('LX Wrocław - Fabryczna 6', 'Fabryczna 8, Wrocław, Polska'), false);
-    assert.equal(providerStreetMatches('LX Wrocław - Fabryczna 6', 'Wołowska 6, Wrocław, Polska'), false);
-    assert.equal(providerStreetMatches('Nowa Wieś 5', 'Stara Wieś 5, Warszawa'), false);
-    assert.equal(providerStreetMatches('LX Wrocław', 'Fabryczna 6, Wrocław, Polska'), false);
-    assert.equal(providerStreetMatches('Clinic 2', 'Clinic 2, Fabryczna 8, Wrocław'), false);
+    assert.equal(providerStreetMatches('LX Wrocław - Fabryczna 6', components('Fabryczna', '6')), true);
+    assert.equal(providerStreetMatches('LX Wrocław - Fabryczna 6', components('Fabryczna', '8')), false);
+    assert.equal(providerStreetMatches('LX Wrocław - Fabryczna 6', components('Wołowska', '6')), false);
+    assert.equal(providerStreetMatches('Nowa Wieś 5', components('Stara Wieś', '5')), false);
+    assert.equal(providerStreetMatches('LX Wrocław', components('Fabryczna', '6')), false);
+    assert.equal(providerStreetMatches('Clinic 2', components('Fabryczna', '8')), false);
+    assert.equal(providerStreetMatches('Al. Jerozolimskie 65/79', components('Aleje Jerozolimskie', '65')), true);
+    assert.equal(providerStreetMatches('LX Warszawa - Pl. Konstytucji 5', components('plac Konstytucji', '5')), true);
+    assert.equal(providerStreetMatches('LX Warszawa - Al.Jerozolimskie 65/79', components('Aleje Jerozolimskie', '65')), true);
+    assert.equal(providerStreetMatches('Plac Konstytucji 5', components('Konstytucji', '5')), true);
+    for (const prefix of ['al', 'al.', 'al. ', 'aleja ', 'aleje ', 'ul', 'ul.', 'ul. ', 'ulica ', 'pl', 'pl.', 'pl. ', 'plac ', 'os', 'os.', 'os. ', 'osiedle ']) {
+        const leading = prefix.endsWith('.') || prefix.endsWith(' ') ? prefix : `${prefix} `;
+        assert.equal(providerStreetMatches(`${leading}Testowa 5/7`, components('Testowa', '5')), true, prefix);
+        assert.equal(providerStreetMatches('Testowa 5', components(`${leading}Testowa`, '5/7')), true, prefix);
+    }
+    assert.equal(providerStreetMatches('Pl. Konstytucji 5', components('plac Zbawiciela', '5')), false);
+    assert.equal(providerStreetMatches('Pl. Konstytucji 5', components('plac Konstytucji', '6')), false);
+    assert.equal(providerStreetMatches('Al.Jerozolimskie 65/79', components('Aleje Jerozolimskie', '66')), false);
+    assert.equal(providerStreetMatches('Osiedlowa 5', components('Osiedle Dlowa', '5')), false);
+    assert.equal(providerStreetMatches('Plac Plac Konstytucji 5', components('plac Konstytucji', '5')), false);
+    assert.equal(providerStreetMatches('LX - 1 Sierpnia 8', components('1 Sierpnia', '8')), true);
+    assert.equal(providerStreetMatches('UL. WOLOWSKA 6', components('ulica Wołowska', '6')), true);
+    assert.equal(providerStreetMatches('Al. Jerozolimskie 65/79', components('Jerozolimskie', '66')), false);
+    assert.equal(providerStreetMatches('1 Sierpnia 8', components('1 Maja', '8')), false);
     assert.equal(providerCityMatches('Warszawa', 'Domaniewska 52, Kraków, Polska'), false);
     assert.equal(providerCityMatches('Warszawa', 'Domaniewska 52, 02-672 Warszawa, Polska'), true);
 });
 test('a clinic street in another city remains excluded when the monitor city name is wrong', async () => {
     const f = coordinatorFixture();
     f.config.cityName = 'Kraków';
-    const place = f.store.place(1, clinic.id, 'Testowa 2, Kraków, Polska', 50, 19);
+    const place = f.store.place(1, clinic.id, 'Testowa 2, Kraków, Polska', 50, 19, components('Testowa', '2'));
     f.store.verifyClinic(1, clinic.id, f.term.term.clinic!, place.revision);
     assert.equal((await f.coordinator.inspect(f.config, [f.term], true)).candidates.length, 0);
     assert.equal(f.books(), 0);

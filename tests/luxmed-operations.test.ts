@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DateTime } from 'luxon';
 import type { Request, Response as ExpressResponse } from 'express';
-import type { CancellationReviewBody, LuxmedCancellationReceipt, LuxmedEvent } from '../luxmedAdapter.ts';
+import type { CancellationReviewBody, LuxmedCancellationReceipt, LuxmedEvent, LuxmedTerm } from '../luxmedAdapter.ts';
 import Database from 'better-sqlite3';
 import { applySmartHoldMigrations, SMART_SCHEMA_SQL } from '../luxmedSmartSchema.ts';
 import { BOOKING_ZONE, evaluateSlot, zonedTime, type AvailabilityPolicy, type Slot } from '../luxmedAvailability.ts';
@@ -10,11 +10,11 @@ import { applyColumnMigrations } from '../schema.ts';
 
 process.env.DB_PATH = ':memory:';
 const db = (await import('../database.ts')).default;
-const { smartStore } = await import('../luxmedSmartStore.ts');
+const { smartStore, digest } = await import('../luxmedSmartStore.ts');
 const { createLuxmedMonitoring, saveLuxmedAccount } = await import('../userStore.ts');
 const { runLuxmedMonitoringCycle, initLuxmedMonitor } = await import('../luxmedMonitor.ts');
 const { smartBooking, SmartBookingCoordinator, smartDependencies, monitorRulesFingerprint } = await import('../luxmedSmartBooking.ts');
-const { luxmedGetReserved, luxmedCancellationReceipts, luxmedLogin, luxmedCancelVisit, luxmedHealthCheck } = await import('../luxmedAdapter.ts');
+const { luxmedGetReserved, luxmedCancellationReceipts, luxmedLogin, luxmedCancelVisit, luxmedHealthCheck, LuxmedApiError } = await import('../luxmedAdapter.ts');
 const { LuxmedUsage, usageEndpoint } = await import('../luxmedUsage.ts');
 const { luxmedStatus, luxmedStatusText } = await import('../luxmedStatus.ts');
 const { queueLuxmedCallback } = await import('../luxmedWebhook.ts');
@@ -87,6 +87,141 @@ test('health checks keep their result and three-second timeout without recording
         assert.deepEqual(timeouts, [3000, 3000]);
         assert.equal((db.prepare('SELECT COUNT(*) AS n FROM luxmed_api_usage').get() as {n: number}).n, 0);
     } finally { restore(); }
+});
+
+test('twenty cold slots check twelve, then resume after two minutes within the account search budget', async () => {
+    reset(); const config = monitor('twelve-slots', 950, 950);
+    config.autobook = false;
+    const day = new Date(clock + 2 * 86400000).toISOString().slice(0, 10);
+    const policy: AvailabilityPolicy = { version: 1, timezone: 'Europe/Warsaw', originLocationId: 'home',
+        windows: [{ date: day, from: '08:00', to: '20:00' }], commitments: [], unresolved: [], softPreferences: [],
+        maxTransitMinutes: 45, maxTaxiMinutes: 30, preparationConfirmed: false };
+    const home = smartStore.place(950, 'home', 'Home', 52, 21);
+    smartStore.verifyLocation(950, home.id, home.revision);
+    const clinic = smartStore.place(950, 'clinic:1:2', 'Testowa 2, Warszawa', 52.1, 21.1,
+        [{ long_name: 'Testowa', types: ['route'] }, { long_name: '2', types: ['street_number'] }]);
+    smartStore.verifyClinic(950, clinic.id, 'Clinic - Testowa 2', clinic.revision);
+    smartStore.draft(950, policy); const confirmation = smartStore.confirmation(950);
+    assert.ok(smartStore.confirm(950, confirmation.token, confirmation.revision));
+    db.prepare('UPDATE luxmed_smart_monitors SET desired_autobook=0,confirmed_fingerprint=?,confirmed_provider_fingerprint=? WHERE monitoring_id=?')
+        .run(monitorRulesFingerprint(config), digest([6, config.serviceName, 1, 'Warszawa', []]), config.id);
+    const terms: LuxmedTerm[] = Array.from({ length: 20 }, (_, i) => {
+        const start = DateTime.fromISO(`${day}T09:00:00`, { zone: 'Europe/Warsaw' }).plus({ minutes: i * 30 });
+        return { additionalData: { isPreparationRequired: false, preparationItems: [] }, term: { clinicId: 2, clinicGroupId: 2,
+            clinic: 'Clinic - Testowa 2', dateTimeFrom: { dateTimeLocal: start.toFormat("yyyy-MM-dd'T'HH:mm:ss") },
+            dateTimeTo: { dateTimeLocal: start.plus({ minutes: 30 }).toFormat("yyyy-MM-dd'T'HH:mm:ss") },
+            doctor: { id: 3, name: 'Doctor' }, isTelemedicine: false, isAdditional: false, isImpediment: false,
+            roomId: 4, scheduleId: 100 + i, serviceId: 6 } };
+    });
+    const coordinator = new SmartBookingCoordinator(smartStore, { ...smartDependencies,
+        capabilities: async () => caps,
+        reserved: async () => [], cities: async () => [{ id: 1, name: 'Warszawa' }],
+        services: async () => [{ id: 6, name: config.serviceName }], cancellations: async () => [],
+        legacyBarrier: async () => ({ state: 'clear' as const }) }, () => null);
+    coordinator.readiness = async () => null;
+    let routeCalls = 0;
+    coordinator.cache = () => ({ warm: () => {}, previous: () => null, prepared: () => null,
+        lookup: async (q: any) => { routeCalls++;
+            const departure = q.kind === 'arrive' ? q.at - 15 * 60000 : q.at;
+            return { query: q, status: 'ok', departure, arrival: departure + 15 * 60000,
+                durationSeconds: 900, distanceMeters: 2000, fetchedAt: clock, cached: false }; },
+    } as any);
+    const previous = { process: smartBooking.process, readiness: smartBooking.readiness, reconcile: smartBooking.reconcile,
+        refreshActive: smartBooking.refreshActiveReservations };
+    smartBooking.process = coordinator.process.bind(coordinator); smartBooking.readiness = async () => null;
+    smartBooking.reconcile = async () => {}; smartBooking.refreshActiveReservations = async () => {};
+    const searches: number[] = [];
+    globalThis.fetch = async (url) => {
+        assert.match(String(url), /\/terms\/search$/); searches.push(clock);
+        return new Response(JSON.stringify({ success: true, data: terms }));
+    };
+    try {
+        const started = clock;
+        await runLuxmedMonitoringCycle();
+        assert.equal(routeCalls, 24, 'two legs for twelve candidates');
+        assert.equal(searches.length, 1);
+        assert.equal(smartStore.enrollment(config.id)!.next_check, started + 120000);
+        assert.deepEqual(luxmedStatus(950).monitors[0].lastResult, { slots: 20, fitting: 12, reasons: { pending_routes: 8 } });
+        clock += 119999; await runLuxmedMonitoringCycle();
+        assert.equal(routeCalls, 24); assert.equal(searches.length, 1);
+        clock++; await runLuxmedMonitoringCycle();
+        assert.equal(routeCalls, 40, 'the remaining eight candidates are checked once');
+        assert.deepEqual(searches, [started, started + 120000]);
+        assert.deepEqual(luxmedStatus(950).monitors[0].lastResult, { slots: 20, fitting: 20, reasons: {} });
+        assert.equal(smartStore.enrollment(config.id)!.issue, null);
+        assert.ok(smartStore.enrollment(config.id)!.next_check >= clock + 600000);
+    } finally {
+        smartBooking.process = previous.process; smartBooking.readiness = previous.readiness; smartBooking.reconcile = previous.reconcile;
+        smartBooking.refreshActiveReservations = previous.refreshActive; restore();
+    }
+});
+
+test('auth, hold and sidecar issues stay separate from the last completed search result', async () => {
+    reset(); const config = monitor('check-issues', 951, 951);
+    const previous = { readiness: smartBooking.readiness, reconcile: smartBooking.reconcile, refresh: smartBooking.refreshActiveReservations,
+        legacy: smartBooking.legacyMonitorIssue };
+    smartBooking.reconcile = async () => {}; smartBooking.refreshActiveReservations = async () => {};
+    smartBooking.readiness = async () => null; smartBooking.legacyMonitorIssue = async () => null;
+    const result = { slots: 0, fitting: 0, reasons: {} };
+    smartStore.searchResult(config.id, result);
+    globalThis.fetch = async () => new Response(JSON.stringify({ success: false, error: { code: 'AUTH_FAILED', message: 'Invalid login' } }), { status: 401 });
+    try {
+        clock += 120000; const checkedAt = clock;
+        await runLuxmedMonitoringCycle();
+        const status = luxmedStatus(951).monitors[0];
+        assert.equal(status.lastCheckAt, checkedAt);
+        assert.deepEqual(status.lastResult, result);
+        assert.match(status.issue!, /авторизации/);
+        assert.match(luxmedStatusText(951), /LuxMed показал 0 слотов\.[\s\S]*Проблема:.*авторизации/);
+        smartStore.portalHealth(951);
+        smartStore.hold(951);
+        await runLuxmedMonitoringCycle();
+        assert.match(luxmedStatus(951).monitors[0].issue!, /Расписание/);
+        smartStore.release(951, smartStore.policy(951)!.holdToken!);
+        db.prepare('UPDATE luxmed_smart_monitors SET next_check=0 WHERE monitoring_id=?').run(config.id);
+        smartBooking.readiness = async () => { throw new LuxmedApiError('Sidecar offline', 'SIDECAR_UNAVAILABLE'); };
+        await runLuxmedMonitoringCycle();
+        assert.match(luxmedStatus(951).monitors[0].issue!, /Сервис LuxMed недоступен/);
+        assert.deepEqual(luxmedStatus(951).monitors[0].lastResult, result);
+    } finally {
+        smartBooking.readiness = previous.readiness; smartBooking.reconcile = previous.reconcile;
+        smartBooking.refreshActiveReservations = previous.refresh; smartBooking.legacyMonitorIssue = previous.legacy; restore();
+    }
+});
+
+test('monitor preserves decision errors and distinguishes preflight errors from search outages', async t => {
+    for (const source of ['decision', 'preflight', 'search-api', 'search-network'] as const) await t.test(source, async () => {
+        reset(); const config = monitor(`issue-${source}`, 952, 952);
+        const previous = { process: smartBooking.process, readiness: smartBooking.readiness, reconcile: smartBooking.reconcile,
+            refresh: smartBooking.refreshActiveReservations, legacy: smartBooking.legacyMonitorIssue };
+        const reason = 'Appointment preparation changed before submission.';
+        const coordinator = new SmartBookingCoordinator(smartStore, smartDependencies, () => null);
+        coordinator.readiness = async () => { throw new Error(reason); };
+        smartBooking.process = coordinator.process.bind(coordinator);
+        smartBooking.readiness = async () => { if (source === 'preflight') throw new Error(reason); return null; };
+        smartBooking.reconcile = async () => {}; smartBooking.refreshActiveReservations = async () => {};
+        smartBooking.legacyMonitorIssue = async () => null;
+        smartStore.issue(config.id, 'Предыдущая проблема.');
+        let searches = 0;
+        globalThis.fetch = async url => {
+            assert.match(String(url), /\/terms\/search$/); searches++;
+            if (source === 'search-network') throw new TypeError('fetch failed');
+            return new Response(JSON.stringify(source === 'search-api'
+                ? { success: false, error: { code: 'SIDECAR_UNAVAILABLE', message: 'Sidecar offline' } }
+                : { success: true, data: [] }));
+        };
+        try {
+            await runLuxmedMonitoringCycle();
+            assert.equal(searches, source === 'preflight' ? 0 : 1);
+            assert.equal(smartStore.enrollment(config.id)!.issue, source.startsWith('search')
+                ? 'Сервис LuxMed недоступен. Повторю проверку позже.' : reason);
+            assert.equal(smartStore.enrollment(config.id)!.failures, 1);
+            assert.ok(smartStore.enrollment(config.id)!.next_check > clock);
+        } finally {
+            smartBooking.process = previous.process; smartBooking.readiness = previous.readiness; smartBooking.reconcile = previous.reconcile;
+            smartBooking.refreshActiveReservations = previous.refresh; smartBooking.legacyMonitorIssue = previous.legacy; restore();
+        }
+    });
 });
 
 test('24 hours of idle five-second ticks make zero sidecar requests and still deliver the outbox', async () => {

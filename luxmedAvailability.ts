@@ -1,4 +1,5 @@
 import { DateTime } from 'luxon';
+import type { AddressComponent } from './googleRoutes';
 
 export const BOOKING_ZONE = process.env.TZ || 'Europe/Warsaw';
 export type TravelMode = 'transit' | 'taxi';
@@ -35,6 +36,7 @@ export interface Place {
     address: string;
     lat: number;
     lng: number;
+    addressComponents?: AddressComponent[];
 }
 export interface BusyInterval {
     id: string;
@@ -69,6 +71,7 @@ export interface TravelEstimate {
     distanceMeters: number;
     fetchedAt: number;
     cached: boolean;
+    transitLegs?: { mode: string; line: string }[];
 }
 export interface FeasibleSlot {
     slot: Slot;
@@ -80,6 +83,7 @@ export interface FeasibleSlot {
     legs: TravelEstimate[];
 }
 export type RouteLookup = (query: TravelQuery) => Promise<TravelEstimate | null>;
+export type SlotRejection = 'invalid_slot' | 'preparation' | 'outside_hours' | 'conflict' | 'location_unverified' | 'too_far' | 'route_unverified';
 export const BUFFERS = { transition: 5 * 60000, checkIn: 10 * 60000, after: 10 * 60000, pickup: 5 * 60000 };
 
 export function validBookingTimeRange(from: unknown, to: unknown): boolean {
@@ -178,13 +182,15 @@ export function compareFeasible(a: FeasibleSlot, b: FeasibleSlot): number {
     return a.day.localeCompare(b.day) || a.taxiLegs - b.taxiLegs || a.travelSeconds - b.travelSeconds || a.slot.start - b.slot.start || a.slot.id.localeCompare(b.slot.id);
 }
 
-export async function evaluateSlot(slot: Slot, policy: AvailabilityPolicy, places: Map<string, Place>, busy: BusyInterval[], route: RouteLookup, now = Date.now()): Promise<FeasibleSlot | null> {
+export async function evaluateSlot(slot: Slot, policy: AvailabilityPolicy, places: Map<string, Place>, busy: BusyInterval[], route: RouteLookup, now = Date.now(), onReject?: (reason: SlotRejection) => void): Promise<FeasibleSlot | null> {
+    const reject = (reason: SlotRejection): null => { onReject?.(reason); return null; };
     const routeDeadline = Date.now() + 2000;
-    if (policy.unresolved.length || !Number.isFinite(slot.start) || !Number.isFinite(slot.end) || slot.end <= slot.start || slot.start < now + BUFFERS.transition) return null;
-    if (typeof slot.preparationRequired !== 'boolean' || (slot.preparationRequired && slot.preparationConfirmed !== true)) return null;
+    if (policy.unresolved.length || !Number.isFinite(slot.start) || !Number.isFinite(slot.end) || slot.end <= slot.start || slot.start < now + BUFFERS.transition) return reject('invalid_slot');
+    if (typeof slot.preparationRequired !== 'boolean' || (slot.preparationRequired && slot.preparationConfirmed !== true)) return reject('preparation');
     const windows = policy.windows.flatMap(w => expandRule(w, slot.start - 86400000, slot.end + 86400000, policy.timezone));
     const window = windows.find(w => w.start <= slot.start && w.end >= slot.end + BUFFERS.after);
-    if (!window || busy.some(b => b.start < slot.end + BUFFERS.after && b.end > slot.start - (slot.telemedicine ? 0 : BUFFERS.checkIn))) return null;
+    if (!window) return reject('outside_hours');
+    if (busy.some(b => b.start < slot.end + BUFFERS.after && b.end > slot.start - (slot.telemedicine ? 0 : BUFFERS.checkIn))) return reject('conflict');
     const before = busy.filter(b => b.end <= slot.start).sort((a, b) => b.end - a.end)[0];
     const after = busy.filter(b => b.start >= slot.end).sort((a, b) => a.start - b.start)[0];
     const slotDay = DateTime.fromMillis(slot.start, { zone: policy.timezone }).toISODate();
@@ -192,23 +198,24 @@ export async function evaluateSlot(slot: Slot, policy: AvailabilityPolicy, place
     // user will be on another day. The itinerary needs a confirmed location
     // transition before either cross-day leg can be used for booking.
     if (before && before.locationId !== policy.originLocationId
-        && DateTime.fromMillis(before.end, { zone: policy.timezone }).toISODate() !== slotDay) return null;
+        && DateTime.fromMillis(before.end, { zone: policy.timezone }).toISODate() !== slotDay) return reject('location_unverified');
     if (after && after.locationId !== policy.originLocationId
-        && DateTime.fromMillis(after.start, { zone: policy.timezone }).toISODate() !== slotDay) return null;
+        && DateTime.fromMillis(after.start, { zone: policy.timezone }).toISODate() !== slotDay) return reject('location_unverified');
     // Overlapping commitments at different places do not establish where the
     // user starts or finishes this journey, even if one wins the sort order.
     const ambiguous = (selected: BusyInterval | undefined) => !!selected && busy.some(other => other !== selected
         && other.start < selected.end && other.end > selected.start && other.locationId !== selected.locationId);
-    if (ambiguous(before) || ambiguous(after)) return null;
+    if (ambiguous(before) || ambiguous(after)) return reject('location_unverified');
     const origin = places.get(before ? before.locationId || '' : policy.originLocationId);
     const destination = places.get(after ? after.locationId || '' : policy.originLocationId);
     const clinic = slot.telemedicine ? origin : places.get(slot.locationId || '');
-    if (!origin || !destination || !clinic) return null;
+    if (!origin || !destination || !clinic) return reject('location_unverified');
     const ready = Math.max(now + BUFFERS.transition, window.start, before ? before.end + (before.transitionMinutes ?? 5) * 60000 : window.start);
     const arrivalBy = slot.start - (slot.telemedicine ? 0 : BUFFERS.checkIn);
     const departAfter = slot.end + BUFFERS.after;
     const homeBy = Math.min(window.end, after?.start ?? window.end);
-    if (ready > arrivalBy || departAfter > homeBy) return null;
+    if (ready > arrivalBy || departAfter > homeBy) return reject('outside_hours');
+    const routeFailures = new Set<SlotRejection>();
 
     async function leg(from: Place, to: Place, at: number, kind: 'depart' | 'arrive', earliest: number, latest: number): Promise<TravelEstimate | null> {
         if (from.id === to.id && from.revision === to.revision) return { query: { from, to, at, kind, mode: 'transit' }, status: 'ok', departure: at, arrival: at, durationSeconds: 0, distanceMeters: 0, fetchedAt: now, cached: false };
@@ -219,14 +226,15 @@ export async function evaluateSlot(slot: Slot, policy: AvailabilityPolicy, place
             let query: TravelQuery = { from, to, mode, at: kind === 'depart' ? at + pickup : at, kind };
             for (let attempt = 0; attempt < 2; attempt++) {
                 const remaining = routeDeadline - Date.now();
-                if (remaining <= 0) return null;
+                if (remaining <= 0) { routeFailures.add('route_unverified'); return null; }
                 let timer: ReturnType<typeof setTimeout> | undefined;
                 let e: TravelEstimate | null;
                 try {
                     e = await Promise.race([route(query), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), remaining); })]);
-                } catch { return null; }
+                } catch { routeFailures.add('route_unverified'); return null; }
                 finally { if (timer) clearTimeout(timer); }
-                if (!e || !usableEstimate(e, query, Math.max(now, Date.now())) || e.durationSeconds > limit * 60) break;
+                if (!e || !usableEstimate(e, query, Math.max(now, Date.now()))) { routeFailures.add('route_unverified'); break; }
+                if (e.durationSeconds > limit * 60) { routeFailures.add('too_far'); break; }
                 const margin = e.cached ? Math.max(5 * 60000, e.durationSeconds * 1000 * 0.2) : 0;
                 if (e.departure - pickup >= earliest && e.arrival + margin <= latest) return e;
                 // A cached transit connection cannot be shifted in time. Ask for an
@@ -262,7 +270,7 @@ export async function evaluateSlot(slot: Slot, policy: AvailabilityPolicy, place
         leg(origin, clinic, arrivalBy, 'arrive', ready, arrivalBy),
         leg(clinic, destination, departAfter, 'depart', departAfter, homeBy),
     ]);
-    if (!inbound || !outbound) return null;
+    if (!inbound || !outbound) return reject(routeFailures.has('route_unverified') ? 'route_unverified' : routeFailures.has('too_far') ? 'too_far' : 'outside_hours');
     const legs = [inbound, outbound];
     return {
         slot, day: DateTime.fromMillis(slot.start, { zone: policy.timezone }).toISODate()!, taxiLegs: legs.filter(l => l.query.mode === 'taxi').length,

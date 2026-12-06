@@ -119,9 +119,8 @@ export class TravelCache {
     }
     prepared(q: TravelQuery): TravelEstimate | null {
         const previous = this.previous(q);
-        // Warm candidates may be ranked now; refresh them behind exact-route
-        // misses so a broad scan cannot consume the foreground deadline.
-        void this.refresh(q, 0);
+        // A broad scan only reads prepared routes. Exact misses are refreshed
+        // within the per-cycle candidate budget.
         if (previous && usableEstimate(previous, q, this.now())) { this.metrics.hits++; return previous; }
         return null;
     }

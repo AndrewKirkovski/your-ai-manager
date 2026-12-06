@@ -4,11 +4,12 @@ import type TelegramBot from 'node-telegram-bot-api';
 import db from './database';
 import { BOOKING_ZONE, expandRule, validatePolicy, zonedTime, type AvailabilityPolicy, type BusyInterval, type Commitment, type Place } from './luxmedAvailability';
 import type { LuxmedTerm } from './luxmedAdapter';
-import { providerStreetMatches } from './googleRoutes';
+import { providerStreetMatches, type AddressComponent } from './googleRoutes';
 import { recordEvent } from './eventLog';
 
 export interface SavedPolicy { userId: number; revision: number; policy: AvailabilityPolicy; state: string; holdToken: string | null; holdAt: number | null; }
-export interface Enrollment { monitoring_id: string; user_id: number; state: string; status: string; next_check: number; failures: number; desired_autobook: number | null; confirmed_fingerprint: string | null; confirmed_provider_fingerprint: string | null; confirmed_clinic_fingerprint: string | null; }
+export interface SearchResult { slots: number; fitting: number; reasons: Record<string, number>; }
+export interface Enrollment { monitoring_id: string; user_id: number; state: string; status: string; next_check: number; failures: number; desired_autobook: number | null; confirmed_fingerprint: string | null; confirmed_provider_fingerprint: string | null; confirmed_clinic_fingerprint: string | null; last_check_at: number | null; last_result: string | null; issue: string | null; }
 export interface SelectedClinicIdentity { clinicId: number; sourceLabel: string; address: string; placeRevision: string; }
 export interface BookingAttempt {
     id: string; user_id: number; account_id: number; monitoring_id: string | null; fingerprint: string;
@@ -138,10 +139,10 @@ export class SmartBookingStore {
                 .run(accountId, authFailure ? 'auth_error' : errorCode ? 'error' : 'ok', errorCode ? null : now,
                     errorCode ? now : null, errorCode || null, errorCode ? 1 : 0);
             if (authFailure) {
-                this.db.prepare(`UPDATE luxmed_smart_monitors SET state='waiting',status='Ошибка авторизации LuxMed. Обнови логин и пароль. Мониторинг ждёт.'
+                this.db.prepare(`UPDATE luxmed_smart_monitors SET state='waiting',issue='Ошибка авторизации LuxMed. Обнови логин и пароль. Мониторинг ждёт.',status='Ошибка авторизации LuxMed. Обнови логин и пароль. Мониторинг ждёт.'
                     WHERE state='active' AND monitoring_id IN (SELECT id FROM luxmed_monitorings WHERE account_id=? AND active=1)`).run(accountId);
             }
-            else if (!errorCode) this.db.prepare(`UPDATE luxmed_smart_monitors SET state='active',next_check=0,status='Авторизация LuxMed восстановлена. Мониторинг продолжен.'
+            else if (!errorCode) this.db.prepare(`UPDATE luxmed_smart_monitors SET state='active',next_check=0,issue=NULL,status='Авторизация LuxMed восстановлена. Мониторинг продолжен.'
                 WHERE state='waiting' AND monitoring_id IN (SELECT id FROM luxmed_monitorings WHERE account_id=? AND active=1)`).run(accountId);
         })();
     }
@@ -339,25 +340,33 @@ export class SmartBookingStore {
     status(monitorId: string, status: string): void {
         this.db.prepare('UPDATE luxmed_smart_monitors SET status=? WHERE monitoring_id=?').run(status, monitorId);
     }
+    searchResult(monitorId: string, result: SearchResult | null, issue: string | null = null): void {
+        this.db.prepare('UPDATE luxmed_smart_monitors SET last_check_at=?,last_result=COALESCE(?,last_result),issue=? WHERE monitoring_id=?')
+            .run(Date.now(), result ? JSON.stringify(result) : null, issue, monitorId);
+    }
+    issue(monitorId: string, issue: string | null): void {
+        this.db.prepare('UPDATE luxmed_smart_monitors SET issue=? WHERE monitoring_id=?').run(issue, monitorId);
+    }
     soleAccountOwner(userId: number, accountId: number): boolean {
         const owners = this.db.prepare('SELECT user_id FROM luxmed_accounts WHERE account_id=? LIMIT 2')
             .all(accountId) as { user_id: number }[];
         return owners.length === 1 && owners[0].user_id === userId;
     }
-    place(userId: number, id: string, address: string, lat: number, lng: number): Place {
+    place(userId: number, id: string, address: string, lat: number, lng: number, addressComponents?: AddressComponent[]): Place {
         if (!id || !address || !Number.isFinite(lat) || Math.abs(lat) > 90 || !Number.isFinite(lng) || Math.abs(lng) > 180) throw new Error('Invalid location.');
         const revision = digest({ address, lat, lng });
         const old = this.places(userId).get(id);
-        this.db.prepare(`INSERT INTO luxmed_smart_places(user_id,id,revision,address,lat,lng) VALUES (?,?,?,?,?,?)
-            ON CONFLICT(user_id,id) DO UPDATE SET revision=excluded.revision,address=excluded.address,lat=excluded.lat,lng=excluded.lng`)
-            .run(userId, id, revision, address, lat, lng);
+        this.db.prepare(`INSERT INTO luxmed_smart_places(user_id,id,revision,address,lat,lng,address_components) VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(user_id,id) DO UPDATE SET revision=excluded.revision,address=excluded.address,lat=excluded.lat,lng=excluded.lng,address_components=excluded.address_components`)
+            .run(userId, id, revision, address, lat, lng, addressComponents ? JSON.stringify(addressComponents) : null);
         if (old && old.revision !== revision) {
             this.db.prepare("UPDATE luxmed_availability SET revision=revision+1,state='draft',confirmation_token=NULL WHERE user_id=?").run(userId);
         }
-        return { id, revision, address, lat, lng };
+        return { id, revision, address, lat, lng, addressComponents };
     }
     places(userId: number): Map<string, Place> {
-        return new Map((this.db.prepare('SELECT id,revision,address,lat,lng FROM luxmed_smart_places WHERE user_id=?').all(userId) as Place[]).map(p => [p.id, p]));
+        return new Map((this.db.prepare('SELECT id,revision,address,lat,lng,address_components FROM luxmed_smart_places WHERE user_id=?').all(userId) as (Place & { address_components: string | null })[])
+            .map(({ address_components, ...p }) => [p.id, { ...p, addressComponents: address_components ? JSON.parse(address_components) : undefined }]));
     }
     verifyLocation(userId: number, locationId: string, placeRevision: string): void {
         const place = this.places(userId).get(locationId);
@@ -375,7 +384,7 @@ export class SmartBookingStore {
     verifyClinic(userId: number, locationId: string, sourceLabel: string, placeRevision: string): void {
         if (!locationId.startsWith('clinic:') || !sourceLabel.trim() || !placeRevision) throw new Error('Incomplete LuxMed clinic identity.');
         const place = this.places(userId).get(locationId);
-        if (!place || place.revision !== placeRevision || !providerStreetMatches(sourceLabel, place.address))
+        if (!place || place.revision !== placeRevision || !providerStreetMatches(sourceLabel, place.addressComponents))
             throw new Error('LuxMed clinic street does not match the verified address.');
         this.db.prepare(`INSERT INTO luxmed_smart_clinic_bindings(user_id,location_id,source_label,place_revision,verified_at)
             VALUES (?,?,?,?,?) ON CONFLICT(user_id,location_id) DO UPDATE SET
@@ -384,7 +393,7 @@ export class SmartBookingStore {
     }
     clinicVerified(userId: number, locationId: string, sourceLabel: string, placeRevision: string): boolean {
         const place = this.places(userId).get(locationId);
-        return !!place && place.revision === placeRevision && providerStreetMatches(sourceLabel, place.address)
+        return !!place && place.revision === placeRevision && providerStreetMatches(sourceLabel, place.addressComponents)
             && !!this.db.prepare(`SELECT 1 FROM luxmed_smart_clinic_bindings WHERE
             user_id=? AND location_id=? AND source_label=? AND place_revision=?`)
             .get(userId, locationId, sourceLabel.trim(), placeRevision);
@@ -400,7 +409,10 @@ export class SmartBookingStore {
             const binding = this.db.prepare(`SELECT source_label,place_revision FROM luxmed_smart_clinic_bindings
                 WHERE user_id=? AND location_id=?`).get(userId, locationId) as
                 { source_label: string; place_revision: string } | undefined;
-            if (!place || !binding || !this.clinicVerified(userId, locationId, binding.source_label, binding.place_revision)) return null;
+            // Existing enrollments retain their identity while inspection
+            // refreshes clinic bindings saved before address components existed.
+            if (!place || !binding || place.revision !== binding.place_revision
+                || place.addressComponents && !this.clinicVerified(userId, locationId, binding.source_label, binding.place_revision)) return null;
             identities.push({ clinicId, sourceLabel: binding.source_label, address: place.address, placeRevision: place.revision });
         }
         return identities;

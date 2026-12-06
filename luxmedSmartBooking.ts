@@ -1,6 +1,6 @@
 import { DateTime } from 'luxon';
-import { BOOKING_ZONE, busyIntervals, evaluateSlot, expandRule, usableEstimate, validBookingTimeRange, zonedTime, type BusyInterval, type FeasibleSlot, type Slot, type TravelQuery } from './luxmedAvailability';
-import { smartStore, SmartBookingStore, digest, requiresPreparation, snapshotCovers, snapshotUsable, type BookingAttempt, type ReservationCoverage, type ReservationSnapshot } from './luxmedSmartStore';
+import { BOOKING_ZONE, busyIntervals, evaluateSlot, expandRule, usableEstimate, validBookingTimeRange, zonedTime, type BusyInterval, type FeasibleSlot, type Slot, type SlotRejection, type TravelQuery } from './luxmedAvailability';
+import { smartStore, SmartBookingStore, digest, requiresPreparation, snapshotCovers, snapshotUsable, type BookingAttempt, type ReservationCoverage, type ReservationSnapshot, type SearchResult } from './luxmedSmartStore';
 import { TravelCache, queueTravelRequest } from './luxmedTravel';
 import { rankWithJev } from './luxmedJev';
 import { providerStreetMatches, providerCityMatches, resolveStreetAddress } from './googleRoutes';
@@ -9,6 +9,8 @@ import { providerIdentityFingerprint, selectedDoctorNames, uniqueCityName, uniqu
 import { rowToMonitoringConfig, type LuxmedMonitoringConfig } from './userStore';
 import { notifyOwner } from './ownerAlerts';
 import { recordEvent } from './eventLog';
+import { bookingDetails } from './luxmedBookingMessage';
+import { escapeHtml } from './telegramFormat';
 
 export const smartDependencies = {
     capabilities: luxmedCapabilities, reserved: luxmedGetReserved, doctors: luxmedGetDoctors, cities: luxmedGetCities, services: luxmedGetServices, monitorings: luxmedGetMonitorings,
@@ -133,7 +135,7 @@ export class SmartBookingCoordinator {
     private reviewedReservationRevisions = new Map<string, string>();
     private backgroundReservationNextAttempt = new Map<number, number>();
     private intervalIndex = new Map<string, BusyInterval[]>();
-    private candidateScans = new Map<string, { key: string; next: number; cold: number[]; unresolved: number[]; candidates: FeasibleSlot[] }>();
+    private candidateScans = new Map<string, { key: string; next: number; cold: number[]; unresolved: number[]; candidates: FeasibleSlot[]; rejections: Map<number, string> }>();
     constructor(readonly store: SmartBookingStore = smartStore, private api: Dependencies = smartDependencies, private configured = smartConfigurationIssue) { }
     private activeAccount(userId: number, accountId: number): boolean {
         const row = this.store.db.prepare('SELECT account_id FROM luxmed_accounts WHERE user_id=?').get(userId) as { account_id: number } | undefined;
@@ -508,17 +510,17 @@ export class SmartBookingCoordinator {
             if (e.eventType !== 'Telemedicine' && e.clinic?.address && e.clinic.city) {
                 let place = this.store.places(userId).get(id);
                 if (!place || !this.store.locationVerified(userId, id, place.revision)
-                    || !providerStreetMatches(e.clinic.address, place.address)
+                    || !providerStreetMatches(e.clinic.address, place.addressComponents)
                     || !providerCityMatches(e.clinic.city, place.address)) {
                     const resolved = await this.api.resolve(`${e.clinic.address}, ${e.clinic.city}`);
-                    if (resolved && providerStreetMatches(e.clinic.address, resolved.address)
+                    if (resolved && providerStreetMatches(e.clinic.address, resolved.addressComponents)
                         && providerCityMatches(e.clinic.city, resolved.address)) {
-                        place = this.store.place(userId, id, resolved.address, resolved.lat, resolved.lng);
+                        place = this.store.place(userId, id, resolved.address, resolved.lat, resolved.lng, resolved.addressComponents);
                         this.store.verifyLocation(userId, id, place.revision);
                     }
                 }
                 if (place && this.store.locationVerified(userId, id, place.revision)
-                    && providerStreetMatches(e.clinic.address, place.address)
+                    && providerStreetMatches(e.clinic.address, place.addressComponents)
                     && providerCityMatches(e.clinic.city, place.address)) locationId = id;
             }
             result.push({ id: `reservation:${e.eventId}`, start: start - (e.eventType === 'Telemedicine' ? 0 : 10 * 60000), end: end + 10 * 60000, transitionMinutes: 0,
@@ -545,9 +547,9 @@ export class SmartBookingCoordinator {
                 if (!this.resolving.has(key)) {
                     const job = queueTravelRequest(async () => {
                         const resolved = await this.api.resolve(`${sourceLabel}, ${cityName}`);
-                        if (resolved && providerStreetMatches(sourceLabel, resolved.address)
+                        if (resolved && providerStreetMatches(sourceLabel, resolved.addressComponents)
                             && providerCityMatches(cityName, resolved.address)) {
-                            const stored = this.store.place(config.userId, id, resolved.address, resolved.lat, resolved.lng);
+                            const stored = this.store.place(config.userId, id, resolved.address, resolved.lat, resolved.lng, resolved.addressComponents);
                             this.store.verifyClinic(config.userId, id, sourceLabel, stored.revision);
                         } else this.store.status(config.id, `LuxMed clinic ${term.term.clinicId} needs a matching street and building number: ${sourceLabel}`);
                     }, 5).catch(() => { this.store.status(config.id, `Could not verify clinic ${term.term.clinicId}'s address.`); }).finally(() => this.resolving.delete(key));
@@ -609,12 +611,13 @@ export class SmartBookingCoordinator {
                 if (this.intervalIndex.size > 1000) this.intervalIndex.delete(this.intervalIndex.keys().next().value!);
             }
             let missingRoute = false;
+            let reason: SlotRejection = 'route_unverified';
             const candidate = await evaluateSlot(slot, effectivePolicy, places, busy, async q => {
                 const route = prepared ? this.cache(config.userId).prepared(q) : await this.cache(config.userId).lookup(q);
                 if (prepared && !route) missingRoute = true;
                 return route;
-            });
-            return { candidate, missingRoute };
+            }, Date.now(), rejected => { reason = rejected; });
+            return { candidate, missingRoute, reason };
         };
         // Each candidate can use both Google workers for its two legs. Starting
         // every candidate together consumes their two-second deadlines in the
@@ -627,7 +630,7 @@ export class SmartBookingCoordinator {
             ordered.map(t => slotFromTerm(t, config.cityId).id)]);
         let scan = this.candidateScans.get(config.id);
         if (!scan || scan.key !== scanKey || allowDraft) {
-            scan = { key: scanKey, next: 0, cold: [], unresolved: [], candidates: [] };
+            scan = { key: scanKey, next: 0, cold: [], unresolved: [], candidates: [], rejections: new Map() };
             // Inspect every slot against usable exact-date routes without
             // queuing Google calls. Warm candidates should not wait for a
             // later polling cycle merely because there are many slots.
@@ -635,6 +638,7 @@ export class SmartBookingCoordinator {
                 const checked = await evaluate(ordered[index], true);
                 if (checked.candidate) scan.candidates.push(checked.candidate);
                 else if (checked.missingRoute) scan.cold.push(index);
+                else scan.rejections.set(index, checked.reason);
             }
         }
         // A verified earlier day does not wait for cold routes on later days.
@@ -650,11 +654,11 @@ export class SmartBookingCoordinator {
             return !!coldDay && (!knownDay || coldDay <= knownDay);
         };
         let checked = 0;
-        while (mustCheckNext() && (allowDraft || checked < 4)) {
+        while (mustCheckNext() && (allowDraft || checked < 12)) {
             const index = scan.cold[scan.next];
             const result = await evaluate(ordered[index], false);
             if (result.candidate) scan.candidates.push(result.candidate);
-            else scan.unresolved.push(index);
+            else { scan.unresolved.push(index); scan.rejections.set(index, result.reason); }
             scan.next++;
             checked++;
         }
@@ -664,10 +668,22 @@ export class SmartBookingCoordinator {
         const unresolved: number[] = [];
         for (const index of scan.unresolved) {
             const result = await evaluate(ordered[index], true);
-            if (result.candidate) scan.candidates.push(result.candidate);
+            if (result.candidate) { scan.candidates.push(result.candidate); scan.rejections.delete(index); }
             else unresolved.push(index);
         }
         scan.unresolved = unresolved;
+        const result: SearchResult = { slots: terms.length, fitting: scan.candidates.length, reasons: {} };
+        const count = (reason: string) => { result.reasons[reason] = (result.reasons[reason] || 0) + 1; };
+        const filteredTerms = new Set(filtered), verifiedTerms = new Set(verified);
+        for (const term of terms) if (!filteredTerms.has(term)) {
+            const start = slotFromTerm(term, config.cityId).start;
+            const time = DateTime.fromMillis(start, { zone: BOOKING_ZONE }).toFormat('HH:mm');
+            count(Number.isFinite(start) && (time < config.timeFrom || time > config.timeTo) ? 'outside_hours' : 'filters');
+        }
+        for (const term of filtered) if (!verifiedTerms.has(term)) count('location_unverified');
+        for (const reason of scan.rejections.values()) count(reason);
+        for (let i = scan.next; i < scan.cold.length; i++) count('pending_routes');
+        this.store.searchResult(config.id, result);
         if (mustCheckNext()) {
             this.candidateScans.set(config.id, scan);
             if (this.candidateScans.size > 100) this.candidateScans.delete(this.candidateScans.keys().next().value!);
@@ -677,7 +693,19 @@ export class SmartBookingCoordinator {
         this.candidateScans.delete(config.id);
         return { candidates: scan.candidates, revision: saved.revision, reservationRevision, complete: true, deferredFromDay };
     }
-    async process(config: LuxmedMonitoringConfig, terms: LuxmedTerm[], manual = false): Promise<{ state: string; message: string }> {
+    async process(config: LuxmedMonitoringConfig, terms: LuxmedTerm[], manual = false): Promise<{ state: string; message: string; retryAfterMs?: number }> {
+        this.store.searchResult(config.id, { slots: terms.length, fitting: 0, reasons: terms.length ? { not_checked: terms.length } : {} });
+        try {
+            const result = await this.decide(config, terms, manual);
+            const blocked = result.state === 'waiting' && result.blocked !== false || ['unknown', 'retryable_failure'].includes(result.state);
+            this.store.issue(config.id, blocked ? result.message : null);
+            return result;
+        } catch (error) {
+            this.store.issue(config.id, error instanceof Error ? error.message : String(error));
+            throw error;
+        }
+    }
+    private async decide(config: LuxmedMonitoringConfig, terms: LuxmedTerm[], manual: boolean): Promise<{ state: string; message: string; blocked?: false; retryAfterMs?: number }> {
         if (!this.activeAccount(config.userId, config.accountId)) return { state: 'waiting', message: 'The LuxMed account changed or is linked to more than one bot user. Resolve account ownership before smart booking.' };
         if (!manual && !this.activeMonitor(config)) return { state: 'waiting', message: 'Smart monitoring is no longer active.' };
         if (config.rebookIfExists) return { state: 'waiting', message: 'Replacement booking is paused until the existing LuxMed visit can be identified and travel checked without that visit.' };
@@ -688,13 +716,19 @@ export class SmartBookingCoordinator {
         try {
             if (this.store.pending(config.userId).length) return { state: 'waiting', message: 'Checking the outcome of a previous booking.' };
             const readiness = await this.readiness(); if (readiness) return { state: 'waiting', message: readiness };
-            if (!terms.length) return { state: 'waiting', message: 'Подходящих слотов LuxMed пока нет.' };
+            const policy = this.store.policy(config.userId);
+            if (!policy || policy.state !== 'confirmed' || policy.holdToken) return { state: 'waiting', message: 'Availability is awaiting review or confirmation.' };
+            if (!terms.length) {
+                if (this.store.db.prepare('SELECT 1 FROM luxmed_cancellation_reviews WHERE account_id=? LIMIT 1').get(config.accountId))
+                    return { state: 'waiting', message: 'An earlier LuxMed cancellation outcome needs verification. Smart booking is on hold.' };
+                return { state: 'waiting', message: 'LuxMed показал 0 слотов.', blocked: false };
+            }
             const cancellationIssue = await this.syncCancellationReceipts(config.accountId);
             if (cancellationIssue) return { state: 'waiting', message: cancellationIssue };
             const legacyBarrier = await this.resolveLegacyBarrier(config.accountId);
             if (legacyBarrier) return { state: 'waiting', message: legacyBarrier };
             const inspected = await this.inspect(config, terms);
-            if (!inspected.complete) return { state: 'waiting', message: 'Checking earlier appointment routes before choosing a day.' };
+            if (!inspected.complete) return { state: 'waiting', message: 'Checking earlier appointment routes before choosing a day.', blocked: false, retryAfterMs: 120000 };
             const saved = this.store.policy(config.userId)!;
             let remaining = inspected.candidates;
             while (remaining.length) {
@@ -720,7 +754,7 @@ export class SmartBookingCoordinator {
                     const nextKnownDay = remaining.reduce<string | null>((day, value) =>
                         !day || value.day < day ? value.day : day, null);
                     if (inspected.deferredFromDay && (!nextKnownDay || nextKnownDay >= inspected.deferredFromDay))
-                        return { state: 'waiting', message: 'Checking routes for later slots before choosing another day.' };
+                        return { state: 'waiting', message: 'Checking routes for later slots before choosing another day.', blocked: false, retryAfterMs: 120000 };
                     continue;
                 }
                 if (rechecked.day !== candidate.day || rechecked.taxiLegs !== candidate.taxiLegs
@@ -753,14 +787,14 @@ export class SmartBookingCoordinator {
                 if (candidate.slot.preparationRequired && !this.store.isPreparationConfirmed(config.userId, current.revision, term))
                     throw new Error('Appointment preparation changed before submission.');
                 if (!config.autobook && !manual) {
-                    this.store.notify(`candidate:${config.id}:${candidate.slot.id}`, config.userId, `LuxMed нашёл подходящий слот: ${DateTime.fromMillis(candidate.slot.start, { zone: BOOKING_ZONE }).setLocale('ru').toFormat('ccc dd LLL yyyy HH:mm')} по варшавскому времени. я только сообщаю о слотах и сам не записывал. скажи, если записать.`);
-                    return { state: 'notified', message: 'Suitable appointment notification queued.' };
+                    this.store.notify(`candidate:${config.id}:${candidate.slot.id}`, config.userId, `LuxMed нашёл подходящий слот.\n${bookingDetails(config.serviceName, term, rechecked)}\nя только сообщаю о слотах и сам не записывал. скажи, если записать.`);
+                    return { state: 'notified', message: 'Suitable appointment notification queued.', retryAfterMs: inspected.deferredFromDay ? 120000 : undefined };
                 }
                 const allReservations = snapshot.value as LuxmedEvent[];
                 const baselineFacts = reservationBaselineFacts(allReservations, candidate.slot.start);
                 const baselineIds = allReservations.map(event => event.eventId).sort((a, b) => a - b);
                 const attempt = this.store.begin(config.userId, config.accountId, manual ? null : config.id, current.revision, digest(term), { term, cityId: config.cityId,
-                    rebookIfExists: config.rebookIfExists, slot: candidate.slot, journey: rechecked,
+                    rebookIfExists: config.rebookIfExists, serviceName: config.serviceName, slot: candidate.slot, journey: rechecked,
                     baseline: snapshot.value, reservationRevision: snapshot.revision });
                 console.log('[LuxMed smart] Submitting verified booking', {
                     monitorId: config.id, decisionMs: Date.now() - started, ranking: ranked.source,
@@ -837,7 +871,7 @@ export class SmartBookingCoordinator {
                         const nextKnownDay = remaining.reduce<string | null>((day, value) =>
                             !day || value.day < day ? value.day : day, null);
                         if (inspected.deferredFromDay && (!nextKnownDay || nextKnownDay >= inspected.deferredFromDay))
-                            return { state: 'waiting', message: 'Checking routes for later slots before choosing another day.' };
+                            return { state: 'waiting', message: 'Checking routes for later slots before choosing another day.', blocked: false, retryAfterMs: 120000 };
                         continue;
                     }
                     if (outcome.state === 'blocked' && outcome.errorCode === 'ACCOUNT_BUSY') {
@@ -858,11 +892,11 @@ export class SmartBookingCoordinator {
                 this.store.notify(`unknown:${attempt.id}`, config.userId, 'не понял, прошла ли запись в LuxMed. проверяю брони, прежде чем пробовать ещё раз.');
                 return { state: 'unknown', message: 'Checking the booking outcome before retrying.' };
             }
-            return { state: 'waiting', message: 'No verified slot fits the confirmed schedule and travel limits.' };
+            return { state: 'waiting', message: 'No verified slot fits the confirmed schedule and travel limits.', blocked: false };
         } finally { this.accounts.delete(config.accountId); this.users.delete(config.userId); }
     }
     private complete(attempt: BookingAttempt, reservationId: number, providerWarning = false): void {
-        const p = JSON.parse(attempt.payload) as { slot: Slot; journey: FeasibleSlot; reservationRevision?: string };
+        const p = JSON.parse(attempt.payload) as { slot: Slot; journey: FeasibleSlot; term?: LuxmedTerm; serviceName?: string; reservationRevision?: string };
         const policy = this.store.policy(attempt.user_id);
         const currentSnapshot = this.store.snapshot(attempt.account_id);
         const monitorStopped = !!attempt.monitoring_id && !this.store.db.prepare(
@@ -871,10 +905,8 @@ export class SmartBookingCoordinator {
         const conflict = policy?.revision !== attempt.policy_revision || !!policy?.holdToken
             || !currentSnapshot || currentSnapshot.revision !== p.reservationRevision
             || monitorStopped || !this.activeAccount(attempt.user_id, attempt.account_id);
-        const time = DateTime.fromMillis(p.slot.start, { zone: BOOKING_ZONE }).setLocale('ru').toFormat('ccc dd LLL HH:mm');
-        const leave = DateTime.fromMillis(p.journey.leaveAt, { zone: BOOKING_ZONE }).toFormat('HH:mm');
         this.store.succeed(attempt.id, reservationId, { id: `reservation:${reservationId}`, start: p.slot.start - (p.slot.telemedicine ? 0 : 10 * 60000), end: p.slot.end + 10 * 60000, transitionMinutes: 0, locationId: p.journey.legs[0]?.query.to.id },
-            `записал тебя в LuxMed: ${time}. бронь ${reservationId}. выходить не позже ${leave}. ${p.journey.taxiLegs ? 'на часть пути нужно такси.' : 'успеваешь на общественном транспорте.'}${providerWarning ? ' LuxMed вернул предупреждение по записи, глянь визит и его инструкции в портале LuxMed.' : ''}${conflict ? ' пока отправлял запись, поменялись твоё расписание, настройки поиска записи, аккаунт или брони LuxMed. проверь эту запись.' : ''}`);
+            `записал тебя в LuxMed.\n${bookingDetails(p.serviceName || `Услуга ${p.term?.term.serviceId || '?'}`, p.term, p.journey)}\nБронь: ${escapeHtml(String(reservationId))}.${providerWarning ? '\nLuxMed вернул предупреждение по записи, глянь визит и его инструкции в портале LuxMed.' : ''}${conflict ? '\nпока отправлял запись, поменялись твоё расписание, настройки поиска записи, аккаунт или брони LuxMed. проверь эту запись.' : ''}`);
         void this.refreshReservations(attempt.account_id, reservationCoverage(p.slot.start, p.slot.end), true).catch(() => console.warn('[LuxMed smart] Post-booking reservation refresh deferred'));
     }
     private async acknowledgeCompletedAttempt(id: string, accountId: number, reservationId: number): Promise<void> {
