@@ -93,7 +93,7 @@ test('history compaction emits one event per skipped, done and failed run with c
     const outcome = async (expected: string) => {
         db.exec('DELETE FROM bot_events');
         await runHistoryCompaction(provider, 'fixture');
-        const rows = db.prepare("SELECT data FROM bot_events WHERE type='history_compaction'").all() as { data: string }[];
+        const rows = db.prepare("SELECT data FROM bot_events WHERE type='history_compaction' AND user_id IS NULL").all() as { data: string }[];
         assert.equal(rows.length, 1);
         const data = JSON.parse(rows[0].data);
         assert.equal(data.outcome, expected);

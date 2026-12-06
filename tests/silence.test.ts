@@ -86,7 +86,7 @@ async function incoming(userId: number, text: string, down: boolean) {
     const pending = new Map<number, boolean>([[userId, true]]);
     let work: Promise<void> = Promise.resolve();
     const handler = callback('bot.on', 'message', {
-        isAllowedUser: () => true, noteInbound: store.noteInbound, smartStore: {hold: () => null}, bot,
+        isAllowedUser: () => true, noteInbound: store.noteInbound, noteTelegramUpdate: store.noteTelegramUpdate, smartStore: {hold: () => null}, bot,
         setProactiveSilence: store.setProactiveSilence,
         enqueueSideEffects: (_id: number, fn: () => Promise<void>) => { work = fn(); return work; },
         getUser: store.getUser, setUser: store.setUser, isSilencePhrase: silence.isSilencePhrase,
@@ -126,7 +126,7 @@ test('stop commands and phrases apply silence before queued work can run', async
         const task = await addTask(userId, routine.id);
         let queued = 0;
         const handler = callback('bot.on', 'message', {
-            isAllowedUser: () => true, noteInbound: store.noteInbound,
+            isAllowedUser: () => true, noteInbound: store.noteInbound, noteTelegramUpdate: store.noteTelegramUpdate,
             isSilencePhrase: silence.isSilencePhrase, setProactiveSilence: store.setProactiveSilence,
             slashMessageNeedsIngressHold: () => false,
             smartStore: {hold: () => null}, bot: fakeBot().bot,
@@ -169,7 +169,7 @@ test('a delayed silence phrase cannot restore silence after the resume command',
     const queued: (() => Promise<void>)[] = [];
     let alerts = 0;
     const ingress = callback('bot.on', 'message', {
-        isAllowedUser: () => true, noteInbound: store.noteInbound, smartStore: {hold: () => null}, bot,
+        isAllowedUser: () => true, noteInbound: store.noteInbound, noteTelegramUpdate: store.noteTelegramUpdate, smartStore: {hold: () => null}, bot,
         setProactiveSilence: store.setProactiveSilence, isSilencePhrase: silence.isSilencePhrase,
         enqueueSideEffects: (_id: number, fn: () => Promise<void>) => { queued.push(fn); },
         getUser: store.getUser, setUser: store.setUser, SetProactiveSilence: silence.SetProactiveSilence,

@@ -221,6 +221,12 @@ export const SCHEMA_SQL = `
         ref TEXT,
         data TEXT
     );
+    CREATE TABLE IF NOT EXISTS history_snapshots (
+        day TEXT NOT NULL,
+        user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        rows INTEGER NOT NULL,
+        PRIMARY KEY(day,user_id)
+    );
     CREATE TABLE IF NOT EXISTS bot_state (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,

@@ -39,6 +39,7 @@ export async function alertProviderDown(now = Date.now()): Promise<void> {
 export async function reportProviderError(error: unknown, now = Date.now()): Promise<void> {
     if (isAbortLikeError(error)) return;
     const kind = classifyProviderError(error);
+    setBotState('provider_last_error', JSON.stringify({kind, at: now}));
     if (kind !== 'credits' && kind !== 'auth') return;
     if (!outage()) {
         setBotState(STATE_KEY, JSON.stringify({since: now, kind}));
@@ -48,6 +49,7 @@ export async function reportProviderError(error: unknown, now = Date.now()): Pro
 }
 
 export async function markProviderUp(now = Date.now(), startedAt = now): Promise<void> {
+    setBotState('provider_last_success', new Date(now).toISOString());
     const down = outage();
     if (!down || startedAt < down.since) return;
     const heldTasks = getHeldProviderTasks(now).length;
@@ -121,4 +123,12 @@ export async function probeProvider(provider: AIProvider, now: () => number = Da
         probing = false;
         if (responded) await markProviderUp(now(), started);
     }
+}
+
+export function getProviderHealth() {
+    const down = outage();
+    const last = getBotState('provider_last_error');
+    return {down: down !== null, downSince: down ? new Date(down.since).toISOString() : null,
+        lastSuccessAt: getBotState('provider_last_success'),
+        lastError: last ? JSON.parse(last) as {kind: string; at: number} : null};
 }

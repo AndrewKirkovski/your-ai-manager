@@ -1,0 +1,29 @@
+
+        .editing { background-color: #1e40af !important; }
+        /* Sticker thumbnail: small by default, zoom on hover so admins can spot
+           detail without clicking. transform-origin keeps the zoom anchored to
+           the left so the row beside it isn't pushed around. z-index lifts the
+           hovered thumb above neighbouring rows. */
+        .sticker-thumb {
+            transition: transform 120ms ease-out;
+            transform-origin: top left;
+        }
+        .sticker-thumb:hover {
+            transform: scale(2.5);
+            z-index: 50;
+            position: relative;
+        }
+    
+[hidden] {display:none!important}
+body {font-family:ui-sans-serif,system-ui,sans-serif;line-height:1.5;font-kerning:normal}
+table {font-variant-numeric:tabular-nums;}
+th,td {vertical-align:top}
+button:disabled {opacity:.5;cursor:default}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible {outline:2px solid #60a5fa;outline-offset:3px}
+.login-card {max-width:28rem;margin:10vh auto}
+.health-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:1rem}
+.health-ok {color:#4ade80}.health-warn {color:#fbbf24}.health-fail {color:#fb7185}
+.chart-scroll {overflow-x:auto}.chart-scroll>svg {height:auto;min-width:100%}
+.chart-legend {display:flex;flex-wrap:wrap;gap:1rem;font-size:12px}.chart-legend span {display:flex;align-items:center;gap:.3rem}
+.event-data {white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}
+[aria-selected=true] {outline:2px solid #60a5fa}

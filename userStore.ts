@@ -1,4 +1,5 @@
 import db from './database';
+import {warsawDay} from './warsawDay';
 import { smartStore } from './luxmedSmartStore';
 import {DateTime} from 'luxon';
 import { validBookingTimeRange } from './luxmedAvailability';
@@ -1384,7 +1385,7 @@ export function getTokenUsageStats(filter: {
 
     type Row = { name: string; note: string | null; model: string | null; day: string; total: number; cnt: number };
     const rows = db.prepare<unknown[], Row>(
-        `SELECT name, note, model, substr(timestamp, 1, 10) AS day, SUM(value) AS total, COUNT(*) AS cnt
+        `SELECT name, note, model, strftime('%Y-%m-%dT%H:00:00Z', timestamp) AS day, SUM(value) AS total, COUNT(*) AS cnt
          FROM stat_entries
          WHERE name IN ('ai_tokens_in','ai_tokens_out','ai_tokens_cache_read','ai_tokens_cache_write') AND timestamp >= ? AND timestamp <= ? ${userClause} ${modelClause}
          GROUP BY name, note, model, day
@@ -1422,7 +1423,7 @@ export function getTokenUsageStats(filter: {
         // aren't requests, so it stays out of the token and request counts.
         const isOut = r.name === 'ai_tokens_out';
         const purpose = r.note || 'unknown';
-        const day = r.day;
+        const day = warsawDay(r.day);
         const modelKey = r.model || 'unknown';
         const cost = isIn || isOut
             ? estimateCostUsd(r.model, isIn ? r.total : 0, isIn ? 0 : r.total)
@@ -1751,4 +1752,107 @@ export function getLuxmedClinicsByCity(cityId: number): { id: number; name: stri
     return stmts.getClinicsByCity.all(cityId)
         .filter(r => r.lat != null && r.lng != null)
         .map(r => ({ id: r.id, name: r.name, lat: r.lat!, lng: r.lng! }));
+}
+
+// Dashboard SQL stays in the data layer. dashboardStore aggregates these small result sets.
+export function consumeBotState(key: string, expected: string): boolean {
+    return db.prepare('DELETE FROM bot_state WHERE key=? AND value=?').run(key, expected).changes === 1;
+}
+
+export function noteTelegramUpdate(now = Date.now()): void {
+    const previous = getBotState('telegram_last_update');
+    if (previous === null || now - Date.parse(previous) >= 60000)
+        setBotState('telegram_last_update', new Date(now).toISOString());
+}
+
+export function getDatabasePath(): string { return db.name; }
+
+export function getPollingErrorCount(now: number): number {
+    const rows = db.prepare("SELECT data FROM bot_events WHERE type='polling_error' AND ts>=?")
+        .all(new Date(now - 3600000).toISOString()) as {data: string | null}[];
+    return rows.reduce((total, row) => total + (row.data ? Number(JSON.parse(row.data).count) || 1 : 1), 0);
+}
+
+export function readDashboardTokenHours(from: Date, to: Date) {
+    return db.prepare(
+        "SELECT user_id AS userId, name, model, strftime('%Y-%m-%dT%H:00:00Z',timestamp) AS hour, SUM(value) AS total " +
+        "FROM stat_entries WHERE timestamp>=? AND timestamp<=? " +
+        "AND name IN ('ai_tokens_in','ai_tokens_out','ai_tokens_cache_read','ai_tokens_cache_write') " +
+        "GROUP BY user_id,name,model,hour ORDER BY hour"
+    ).all(from.toISOString(), to.toISOString()) as {userId: number; name: string; model: string | null; hour: string; total: number}[];
+}
+
+export function readDashboardReminders(from: Date, to: Date) {
+    const outcomes = db.prepare(
+        "SELECT type,strftime('%Y-%m-%dT%H:00:00Z',ts) AS hour, COUNT(*) AS count FROM bot_events " +
+        "WHERE ts>=? AND ts<=? AND type IN ('reminder_delivered','reminder_undelivered','reminder_held','reminder_minimal','reminder_cap') GROUP BY type,hour"
+    ).all(from.toISOString(), to.toISOString()) as {type: string; hour: string; count: number}[];
+    const openTasks = db.prepare("SELECT status,COUNT(*) AS count FROM tasks WHERE status IN ('pending','needs_replanning') GROUP BY status")
+        .all() as {status: string; count: number}[];
+    return {outcomes, openTasks};
+}
+
+export function readDashboardUsers() {
+    const users = db.prepare(
+        "SELECT user_id AS userId,last_inbound_at AS lastInboundAt,silenced_at AS silencedAt,silence_reason AS silenceReason," +
+        "unreachable_at AS unreachableAt,unreachable_reason AS unreachableReason," +
+        "(SELECT COUNT(*) FROM tasks t WHERE t.user_id=u.user_id AND status IN ('pending','needs_replanning')) AS openTasks " +
+        "FROM users u WHERE user_id!=0 ORDER BY user_id"
+    ).all() as {userId: number; lastInboundAt: string | null; silencedAt: string | null; silenceReason: string | null;
+        unreachableAt: string | null; unreachableReason: string | null; openTasks: number}[];
+    const routines = db.prepare(
+        "SELECT id,user_id AS userId,name,unanswered_streak AS unansweredStreak,backoff_until AS backoffUntil " +
+        "FROM routines r WHERE is_active=1 AND is_deleted=0 ORDER BY user_id,id"
+    ).all() as {id: string; userId: number; name: string; unansweredStreak: number; backoffUntil: string | null}[];
+    const deliveries = db.prepare(
+        "SELECT t.routine_id AS routineId,t.user_id AS userId,MAX(e.ts) AS lastDeliveredAt " +
+        "FROM bot_events e JOIN tasks t ON t.id=e.ref AND t.user_id=e.user_id " +
+        "WHERE e.type='reminder_delivered' AND t.routine_id IS NOT NULL GROUP BY t.routine_id,t.user_id"
+    ).all() as {routineId: string; userId: number; lastDeliveredAt: string}[];
+    const lastDeliveredByRoutine = new Map(deliveries.map(row => [`${row.userId}:${row.routineId}`, row.lastDeliveredAt]));
+    const dashboardRoutines = routines.map(routine => ({...routine,
+        lastDeliveredAt: lastDeliveredByRoutine.get(`${routine.userId}:${routine.id}`) ?? null,
+    }));
+    return users.map(user => ({...user, name: String(user.userId), routines: dashboardRoutines.filter(r => r.userId === user.userId)}));
+}
+
+export type DashboardEventFilter = {type?: string; level?: string; userId?: number; beforeId?: number; limit: number};
+export function readDashboardEvents(filter: DashboardEventFilter) {
+    const conditions: string[] = [], params: (string | number)[] = [];
+    for (const [column, value] of [['type', filter.type], ['level', filter.level], ['user_id', filter.userId]] as const) {
+        if (value !== undefined && value !== '') { conditions.push(column + '=?'); params.push(value); }
+    }
+    if (filter.beforeId !== undefined) { conditions.push('id<?'); params.push(filter.beforeId); }
+    const rows = db.prepare('SELECT id,ts,type,level,user_id AS userId,ref,data FROM bot_events ' +
+        (conditions.length ? 'WHERE ' + conditions.join(' AND ') : '') + ' ORDER BY id DESC LIMIT ?')
+        .all(...params, filter.limit) as {id: number; ts: string; type: string; level: string; userId: number | null; ref: string | null; data: string | null}[];
+    return rows.map(row => ({...row, data: row.data ? JSON.parse(row.data) as unknown : null}));
+}
+
+export function readDashboardHistory() {
+    const users = db.prepare(
+        "SELECT user_id AS userId,(SELECT COUNT(*) FROM message_history m WHERE m.user_id=u.user_id) AS rows," +
+        "(SELECT COUNT(*) FROM message_history m WHERE m.user_id=u.user_id AND substr(m.content,1,25)='<system>Compacted summary') AS compactedRows," +
+        "(SELECT ts FROM bot_events e WHERE e.user_id=u.user_id AND type='history_compaction' ORDER BY id DESC LIMIT 1) AS lastCompactionAt " +
+        "FROM users u WHERE user_id!=0 ORDER BY user_id"
+    ).all() as {userId: number; rows: number; compactedRows: number; lastCompactionAt: string | null}[];
+    const series = db.prepare('SELECT day,user_id AS userId,rows FROM history_snapshots ORDER BY day,user_id')
+        .all() as {day: string; userId: number; rows: number}[];
+    return {users: users.map(user => ({...user, lastCompaction: readDashboardEvents({
+        type: 'history_compaction', userId: user.userId, limit: 1,
+    })[0] ?? null})), series};
+}
+
+export function snapshotHistory(now = Date.now()): void {
+    db.prepare('INSERT INTO history_snapshots(day,user_id,rows) ' +
+        'SELECT ?,u.user_id,COUNT(m.id) FROM users u LEFT JOIN message_history m ON m.user_id=u.user_id WHERE u.user_id!=0 GROUP BY u.user_id ' +
+        'ON CONFLICT(day,user_id) DO UPDATE SET rows=excluded.rows').run(warsawDay(now));
+}
+
+/** Called only by the nightly cron, never by a request handler. */
+export function runDatabaseQuickCheck(now = Date.now()): void {
+    let result: string;
+    try { result = (db.pragma('quick_check') as {quick_check: string}[]).map(row => row.quick_check).join('; '); }
+    catch (error) { result = error instanceof Error ? error.message : 'Integrity check failed'; }
+    setBotState('database_quick_check', JSON.stringify({checkedAt: new Date(now).toISOString(), result}));
 }

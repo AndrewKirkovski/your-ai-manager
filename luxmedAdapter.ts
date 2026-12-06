@@ -245,7 +245,7 @@ async function performSidecarRequest<T>(method: string, path: string, body?: unk
             'Content-Type': 'application/json',
             ...(SIDECAR_SECRET ? { 'X-LuxMed-Secret': SIDECAR_SECRET } : {}),
         },
-        signal: AbortSignal.timeout(35000),
+        signal: AbortSignal.timeout(path === '/api/v1/health' ? 3000 : 35000),
     };
     if (body) {
         options.body = JSON.stringify(body);

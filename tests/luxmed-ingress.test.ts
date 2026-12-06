@@ -40,3 +40,12 @@ test('goal text is held only by its command handler, keeping its pause token vis
     assert.equal(slashMessageNeedsIngressHold('/goal  \nI am away Friday'), true);
     assert.equal(slashMessageNeedsIngressHold('/busy Friday'), true);
 });
+
+test('dashboard and silence commands without arguments do not take an ingress hold', () => {
+    for (const command of ['/dash', '/stop', '/resume', '/dash@SomeBot']) {
+        assert.equal(slashMessageNeedsIngressHold(command), false, command);
+    }
+    for (const command of ['/dash something', '/stop something', '/resume something']) {
+        assert.equal(slashMessageNeedsIngressHold(command), true, command);
+    }
+});

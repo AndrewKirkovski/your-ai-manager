@@ -68,7 +68,7 @@ test('message ingress clears reachability and unanswered pings before the slash 
     db.prepare('UPDATE tasks SET unanswered_pings=4 WHERE user_id=130').run();
     await markUnreachable(130, 'blocked');
     const handler = callback('bot.on', 'message', {
-        isAllowedUser: () => true, noteInbound: store.noteInbound, slashMessageNeedsIngressHold: () => false,
+        isAllowedUser: () => true, noteInbound: store.noteInbound, noteTelegramUpdate: store.noteTelegramUpdate, slashMessageNeedsIngressHold: () => false,
         isSilencePhrase: () => false, setProactiveSilence: store.setProactiveSilence,
     });
     handler({ from: { id: 130 }, chat: { id: 130 }, text: '/tasks' });

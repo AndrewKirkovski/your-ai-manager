@@ -3,6 +3,8 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 import { startWebServer } from './webServer';
+import {handleDashCommand} from './webAuth';
+import {noteTelegramUpdate, snapshotHistory, runDatabaseQuickCheck} from './userStore';
 
 import TelegramBot from 'node-telegram-bot-api';
 import { telegramBotOptions } from './telegramBotOptions';
@@ -695,6 +697,8 @@ cron.schedule('* * * * *', async () => {
 
 // Retain operational events for 90 days and AI calls for 30 days.
 cron.schedule('0 3 * * *', () => pruneEvents(), { timezone: BOT_TZ });
+cron.schedule('30 4 * * *', () => runDatabaseQuickCheck(), { timezone: 'Europe/Warsaw' });
+cron.schedule('5 0 * * *', () => snapshotHistory(), { timezone: 'Europe/Warsaw' });
 cron.schedule('*/10 * * * *', () => probeProvider(provider), { timezone: BOT_TZ });
 
 // Compact history once per hour
@@ -1221,7 +1225,12 @@ bot.onText(/^\/(stop|resume)(?:@\w+)?\s*$/i, serialTextHandler(async (msg, match
     await safeSend(bot, msg.chat.id, silent ? SILENCE_REPLY : RESUME_REPLY);
 }));
 
+bot.onText(/^\/dash(?:@\w+)?\s*$/, msg => {
+    void handleDashCommand(bot, msg).catch(error => console.error('[dash] Login link failed:', error instanceof Error ? error.message : String(error)));
+});
+
 bot.on('message', (msg) => {
+    noteTelegramUpdate();
     const userId = msg.from?.id;
     if (!userId) return;
     if (!isAllowedUser(userId)) {
