@@ -4,6 +4,9 @@ export function applySmartHoldMigrations(db: Database.Database): void {
     for (const [table, columns] of [
         ['luxmed_availability', [['hold_at', 'INTEGER'], ['confirmation_message_id', 'INTEGER']]],
         ['luxmed_notification_outbox', [['reply_markup', 'TEXT']]],
+        ['luxmed_cancellation_reviews', [['first_missing_at', 'INTEGER'], ['last_present_at', 'INTEGER'],
+            ['checks', 'INTEGER NOT NULL DEFAULT 0'], ['outcome', 'TEXT'], ['outcome_at', 'INTEGER'], ['last_error', 'TEXT'],
+            ['error_count', 'INTEGER NOT NULL DEFAULT 0'], ['first_error_at', 'INTEGER']]],
     ] as const) {
         const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
         for (const [name, type] of columns) {
@@ -35,6 +38,9 @@ CREATE TABLE IF NOT EXISTS luxmed_attempt_retries (
 CREATE TABLE IF NOT EXISTS luxmed_cancellation_reviews (
     account_id INTEGER NOT NULL, reservation_id INTEGER NOT NULL,
     start_at INTEGER NOT NULL, opened_at INTEGER NOT NULL,
+    first_missing_at INTEGER, last_present_at INTEGER, checks INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT, outcome_at INTEGER, last_error TEXT,
+    error_count INTEGER NOT NULL DEFAULT 0, first_error_at INTEGER,
     PRIMARY KEY(account_id, reservation_id, start_at)
 );
 CREATE TABLE IF NOT EXISTS luxmed_availability (

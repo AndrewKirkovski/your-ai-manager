@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { DateTime } from 'luxon';
 import type { Request, Response as ExpressResponse } from 'express';
-import type { LuxmedCancellationReceipt } from '../luxmedAdapter.ts';
-import { evaluateSlot, zonedTime, type AvailabilityPolicy, type Slot } from '../luxmedAvailability.ts';
+import type { CancellationReviewBody, LuxmedCancellationReceipt, LuxmedEvent } from '../luxmedAdapter.ts';
+import Database from 'better-sqlite3';
+import { applySmartHoldMigrations, SMART_SCHEMA_SQL } from '../luxmedSmartSchema.ts';
+import { BOOKING_ZONE, evaluateSlot, zonedTime, type AvailabilityPolicy, type Slot } from '../luxmedAvailability.ts';
 import { applyColumnMigrations } from '../schema.ts';
 
 process.env.DB_PATH = ':memory:';
@@ -22,6 +25,7 @@ const realFetch = globalThis.fetch;
 let clock = Date.UTC(2027, 0, 1);
 
 function reset() {
+    globalThis.fetch = async () => { throw new Error('Test request must be mocked'); };
     db.pragma('foreign_keys=OFF');
     for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'luxmed_%'").all() as { name: string }[])
         db.prepare(`DELETE FROM ${name}`).run();
@@ -443,7 +447,7 @@ test('cancellation receipts resolve only the same account, reservation and start
     });
     let receipts: LuxmedCancellationReceipt[] = [confirmed(99, start), { ...confirmed(77, start - 3600000),
         state: 'verified_still_reserved', reviewAction: 'verified_still_reserved' }];
-    const api = { ...smartDependencies, cancellations: async () => receipts, reserved: async () => [] };
+    const api = { ...smartDependencies, cancellations: async () => receipts, reserved: async () => [], reviewCancellation: async () => {} };
     const coordinator = new SmartBookingCoordinator(smartStore, api, () => null);
     const hold = 'An earlier LuxMed cancellation outcome needs verification. Smart booking is on hold.';
     try {
@@ -636,5 +640,274 @@ test('ending a monitor is atomic and idempotent for stop, account change and suc
         assert.deepEqual(['stop','switch','book'].map(id => smartStore.enrollment(id)!.state), ['stopped','stopped','booked']);
         assert.equal(db.prepare('SELECT COUNT(*) AS n FROM luxmed_monitorings WHERE active=1').get().n, 0);
         assert.equal(db.prepare('SELECT COUNT(*) AS n FROM luxmed_notification_outbox').get().n, 3);
+    } finally { restore(); }
+});
+
+function cancellationFixture() {
+    reset();
+    const accountId = 950, reservationId = 77, startAt = clock + 2 * 86400000;
+    const fixture = {
+        accountId, reservationId, startAt, openedAt: clock, fetches: [] as number[], posts: [] as CancellationReviewBody[],
+        visits: [] as LuxmedEvent[], receipts: [{ accountId, reservationId, startAt, state: 'pending' }] as LuxmedCancellationReceipt[],
+        incomplete: false, reject: false,
+        visit: (start = startAt): LuxmedEvent => ({ eventId: reservationId, date: new Date(start).toISOString(),
+            dateTo: new Date(start + 1800000).toISOString(), eventType: 'Telemedicine', status: 'reserved', title: 'Приём' }),
+        row: () => db.prepare('SELECT * FROM luxmed_cancellation_reviews WHERE account_id=? AND reservation_id=? AND start_at=?')
+            .get(accountId, reservationId, startAt),
+    };
+    smartStore.cancellationReview(accountId, reservationId, startAt, true);
+    globalThis.fetch = async (url, init) => {
+        const parsed = new URL(String(url));
+        let data: unknown;
+        if (parsed.pathname.endsWith('/cancellation-receipts')) data = fixture.receipts;
+        else if (parsed.pathname.endsWith('/reserved/verified')) {
+            assert.ok(Date.parse(parsed.searchParams.get('from')!) <= startAt);
+            assert.ok(Date.parse(parsed.searchParams.get('to')!) > startAt);
+            fixture.fetches.push(clock);
+            data = fixture.incomplete ? { complete: false } : fixture.visits;
+        } else if (parsed.pathname.endsWith(`/cancellation-receipts/${reservationId}/review`)) {
+            assert.equal(init?.method, 'POST');
+            fixture.posts.push(JSON.parse(init!.body as string));
+            if (fixture.reject) return new Response(JSON.stringify({ success: false,
+                error: { code: 'RESERVATION_STILL_PRESENT', message: 'Reservation is still present' } }), { status: 409 });
+        } else throw new Error(`Unexpected fixture request: ${parsed.pathname}`);
+        return new Response(JSON.stringify({ success: true, data }));
+    };
+    const coordinator = new SmartBookingCoordinator(smartStore,
+        { ...smartDependencies, capabilities: async () => ['cancellation-receipts-v3'] }, () => null);
+    return { ...fixture, coordinator, state: fixture, sync: () => coordinator['syncCancellationReceipts'](accountId) };
+}
+
+test('cancellation review migration preserves L1 rows and is idempotent', () => {
+    const legacy = new Database(':memory:');
+    try {
+        legacy.exec(SMART_SCHEMA_SQL);
+        legacy.exec(`DROP TABLE luxmed_cancellation_reviews;
+            CREATE TABLE luxmed_cancellation_reviews(account_id INTEGER NOT NULL,reservation_id INTEGER NOT NULL,
+                start_at INTEGER NOT NULL,opened_at INTEGER NOT NULL,PRIMARY KEY(account_id,reservation_id,start_at));
+            INSERT INTO luxmed_cancellation_reviews VALUES (1,77,123,456)`);
+        applySmartHoldMigrations(legacy); applySmartHoldMigrations(legacy);
+        assert.deepEqual(legacy.prepare('SELECT * FROM luxmed_cancellation_reviews').get(), {
+            account_id: 1, reservation_id: 77, start_at: 123, opened_at: 456, first_missing_at: null,
+            last_present_at: null, checks: 0, outcome: null, outcome_at: null, last_error: null,
+            error_count: 0, first_error_at: null,
+        });
+    } finally { legacy.close(); }
+});
+
+test('two complete missing fetches ten minutes apart confirm once with audit details and usage', async () => {
+    const f = cancellationFixture();
+    try {
+        // A retained booking must not turn a missing raw reservation into a present observation.
+        smartStore.saveSnapshot(f.accountId, [f.visit()], { from: clock, to: f.startAt + 86400000 }, clock - 60001);
+        await f.coordinator.reconcile();
+        assert.equal(f.posts.length, 0); assert.equal(f.row().checks, 1);
+        assert.equal(f.row().first_missing_at, f.openedAt);
+        clock += 10 * 60000 - 1;
+        await f.sync(); assert.equal(f.posts.length, 0); assert.equal(f.fetches.length, 1);
+        clock++;
+        await f.sync();
+        assert.deepEqual(f.posts, [{ expectedStartAt: f.startAt, action: 'confirmed_cancelled', operator: 'bot:auto',
+            providerRequestSettled: true, cancellationStatusVerified: true,
+            reason: `Reservation absent in verified fetches at ${new Date(f.openedAt).toISOString()} and ${new Date(clock).toISOString()}.` }]);
+        assert.equal(f.row().checks, 2); assert.equal(f.row().outcome, 'confirmed_cancelled');
+        assert.equal(f.row().outcome_at, clock);
+        clock += 10 * 60000;
+        await new SmartBookingCoordinator(smartStore, { ...smartDependencies,
+            capabilities: async () => ['cancellation-receipts-v3'] }, () => null).reconcile();
+        assert.equal(f.posts.length, 1);
+        assert.equal(db.prepare(`SELECT calls,errors FROM luxmed_api_usage WHERE account_id=?
+            AND endpoint='POST /accounts/:id/visits/cancellation-receipts/:id/review'`).get(f.accountId).calls, 1);
+        f.state.receipts = [{ ...f.state.receipts[0], state: 'confirmed', reviewAction: 'confirmed_cancelled',
+            confirmedAt: clock, reviewedAt: clock, reviewedBy: 'bot:auto', reviewReason: f.posts[0].reason }];
+        assert.equal(await f.sync(), null);
+        assert.equal(f.row(), undefined); assert.equal(smartStore.wasCancelled(f.accountId, f.reservationId, f.startAt), true);
+    } finally { restore(); }
+});
+
+test('incomplete reservation fetches do not count as cancellation evidence', async () => {
+    const f = cancellationFixture();
+    try {
+        f.state.incomplete = true;
+        await f.sync(); assert.equal(f.row().checks, 0); assert.equal(f.row().first_missing_at, null);
+        assert.equal(f.row().outcome, 'error'); assert.match(f.row().last_error, /snapshot requires/);
+        clock += 10 * 60000; f.state.incomplete = false;
+        await f.sync(); assert.equal(f.posts.length, 0); assert.equal(f.row().checks, 1);
+        assert.equal(f.row().first_missing_at, clock);
+        clock += 10 * 60000; await f.sync(); assert.equal(f.posts.length, 1);
+    } finally { restore(); }
+});
+
+test('fetch completion times less than ten minutes apart cannot confirm cancellation', async () => {
+    const f = cancellationFixture(), fetch = globalThis.fetch;
+    let first = true;
+    globalThis.fetch = async (url, init) => {
+        if (String(url).includes('/reserved/verified') && first) { first = false; clock += 30000; }
+        return fetch(url, init);
+    };
+    try {
+        await f.sync(); assert.equal(f.row().first_missing_at, f.openedAt + 30000);
+        clock = f.openedAt + 10 * 60000;
+        await f.sync(); assert.equal(f.fetches.length, 2); assert.equal(f.posts.length, 0);
+        assert.equal(f.row().checks, 2);
+        clock += 10 * 60000; await f.sync(); assert.equal(f.posts.length, 1);
+    } finally { restore(); }
+});
+
+test('a present reservation resets missing evidence before another pair can confirm cancellation', async () => {
+    const f = cancellationFixture();
+    try {
+        await f.sync(); clock += 10 * 60000;
+        f.state.visits = [f.visit()]; await f.sync();
+        assert.equal(f.row().first_missing_at, null); assert.equal(f.row().last_present_at, clock);
+        clock += 10 * 60000; f.state.visits = []; await f.sync(); assert.equal(f.posts.length, 0);
+        clock += 10 * 60000; await f.sync(); assert.equal(f.posts.length, 1);
+    } finally { restore(); }
+});
+
+test('a still-reserved visit is reviewed after six hours and alerts the owner once', async () => {
+    const f = cancellationFixture(), previousOwner = process.env.OWNER_USER_ID;
+    process.env.OWNER_USER_ID = '999'; const alerts: string[] = [];
+    initOwnerAlerts({ sendMessage: async (_id: number, message: string) => { alerts.push(message); return { message_id: 1 }; } } as any);
+    try {
+        f.state.visits = [f.visit()];
+        clock += 6 * 3600000 - 10 * 60000;
+        await f.sync(); assert.equal(f.posts.length, 0); assert.equal(alerts.length, 0);
+        clock += 10 * 60000; await f.sync();
+        assert.equal(f.posts.length, 1); assert.equal(f.posts[0].action, 'verified_still_reserved');
+        assert.equal(f.posts[0].operator, 'bot:auto'); assert.equal(f.posts[0].expectedStartAt, f.startAt);
+        assert.equal(f.posts[0].providerRequestSettled, true); assert.equal(f.posts[0].cancellationStatusVerified, true);
+        assert.equal(f.row().first_missing_at, null); assert.equal(f.row().last_present_at, clock);
+        clock += 10 * 60000; await f.sync();
+        assert.equal(f.posts.length, 1); assert.equal(alerts.length, 1);
+        assert.ok(alerts[0].includes(DateTime.fromMillis(f.startAt, { zone: BOOKING_ZONE }).toFormat('dd.MM.yyyy HH:mm')));
+        f.state.receipts = [{ ...f.state.receipts[0], state: 'verified_still_reserved', reviewedAt: clock,
+            reviewedBy: 'bot:auto', reviewReason: f.posts[0].reason, reviewAction: 'verified_still_reserved' }];
+        assert.equal(await f.sync(), null); assert.equal(f.row(), undefined);
+    } finally { if (previousOwner === undefined) delete process.env.OWNER_USER_ID; else process.env.OWNER_USER_ID = previousOwner; restore(); }
+});
+
+test('a moved reservation is never auto-reviewed and alerts the owner once with both times', async () => {
+    const f = cancellationFixture(), previousOwner = process.env.OWNER_USER_ID;
+    process.env.OWNER_USER_ID = '999'; const alerts: string[] = [];
+    initOwnerAlerts({ sendMessage: async (_id: number, message: string) => { alerts.push(message); return { message_id: 1 }; } } as any);
+    try {
+        const movedStart = f.startAt + 3600000;
+        f.state.visits = [f.visit(movedStart)];
+        await f.sync(); clock += 10 * 60000; await f.sync();
+        assert.equal(f.posts.length, 0); assert.equal(alerts.length, 1);
+        assert.equal(f.row().outcome, 'moved'); assert.equal(f.row().first_missing_at, null);
+        assert.ok(alerts[0].includes(DateTime.fromMillis(f.startAt, { zone: BOOKING_ZONE }).toFormat('dd.MM.yyyy HH:mm')));
+        assert.ok(alerts[0].includes(DateTime.fromMillis(movedStart, { zone: BOOKING_ZONE }).toFormat('dd.MM.yyyy HH:mm')));
+    } finally { if (previousOwner === undefined) delete process.env.OWNER_USER_ID; else process.env.OWNER_USER_ID = previousOwner; restore(); }
+});
+
+test('a 409 review conflict is saved as an event and does not stop receipt reconciliation', async () => {
+    const f = cancellationFixture();
+    try {
+        await f.sync(); clock += 15 * 60000; f.state.reject = true;
+        const otherStart = f.startAt + 86400000;
+        smartStore.cancellationReview(f.accountId, 88, otherStart, true);
+        f.state.receipts.push({ accountId: f.accountId, reservationId: 88, startAt: otherStart, state: 'confirmed',
+            confirmedAt: clock, reviewedAt: clock, reviewedBy: 'operator', reviewReason: 'Checked visit', reviewAction: 'confirmed_cancelled' });
+        await assert.doesNotReject(f.coordinator.reconcile());
+        assert.match(f.row().last_error, /409 RESERVATION_STILL_PRESENT/); assert.equal(f.row().outcome, 'error');
+        assert.equal(smartStore.wasCancelled(f.accountId, 88, otherStart), true);
+        const event = db.prepare(`SELECT data FROM bot_events WHERE type='luxmed_cancellation_review' AND ref=?
+            ORDER BY rowid DESC LIMIT 1`).get(`${f.accountId}:${f.reservationId}:${f.startAt}`);
+        assert.equal(JSON.parse(event.data).outcome, 'error'); assert.match(JSON.parse(event.data).error, /RESERVATION_STILL_PRESENT/);
+        assert.equal(db.prepare(`SELECT errors FROM luxmed_api_usage WHERE account_id=?
+            AND endpoint='POST /accounts/:id/visits/cancellation-receipts/:id/review'`).get(f.accountId).errors, 1);
+    } finally { restore(); }
+});
+
+test('three failed cancellation POSTs alert once per receipt and keep retrying across coordinators', async () => {
+    clock = Date.UTC(2027, 5, 1, 7, 30);
+    const f = cancellationFixture(), previousOwner = process.env.OWNER_USER_ID;
+    process.env.OWNER_USER_ID = '999'; const alerts: string[] = [];
+    initOwnerAlerts({ sendMessage: async (_id: number, message: string) => { alerts.push(message); return { message_id: 1 }; } } as any);
+    try {
+        await f.sync(); f.state.reject = true;
+        for (let attempt = 1; attempt <= 5; attempt++) {
+            clock += 10 * 60000;
+            const coordinator = new SmartBookingCoordinator(smartStore, smartDependencies, () => null);
+            assert.ok(await coordinator['syncCancellationReceipts'](f.accountId));
+            assert.equal(f.posts.length, attempt); assert.equal(f.row().error_count, attempt);
+            assert.equal(alerts.length, attempt < 3 ? 0 : 1);
+        }
+        for (const value of [`аккаунт ${f.accountId}`, `бронь ${f.reservationId}`, '05.06.2027 09:30', '409 RESERVATION_STILL_PRESENT'])
+            assert.ok(alerts[0].includes(value), alerts[0]);
+        assert.equal(f.row().first_error_at, f.openedAt + 10 * 60000);
+        f.state.visits = [f.visit()]; clock += 10 * 60000; await f.sync();
+        f.state.visits = []; clock += 10 * 60000; await f.sync();
+        for (let attempt = 1; attempt <= 3; attempt++) { clock += 10 * 60000; await f.sync(); }
+        assert.equal(f.posts.length, 8); assert.equal(alerts.length, 1);
+        assert.equal(f.state.receipts[0].state, 'pending');
+    } finally { if (previousOwner === undefined) delete process.env.OWNER_USER_ID; else process.env.OWNER_USER_ID = previousOwner; restore(); }
+});
+
+test('a successful cancellation review step resets both error streak thresholds', async () => {
+    const f = cancellationFixture(), previousOwner = process.env.OWNER_USER_ID;
+    process.env.OWNER_USER_ID = '999'; const alerts: string[] = [];
+    initOwnerAlerts({ sendMessage: async (_id: number, message: string) => { alerts.push(message); return { message_id: 1 }; } } as any);
+    try {
+        await f.sync(); f.state.reject = true;
+        for (let attempt = 1; attempt <= 2; attempt++) { clock += 10 * 60000; await f.sync(); }
+        assert.equal(f.posts.length, 2); assert.equal(f.row().error_count, 2); assert.equal(alerts.length, 0);
+        f.state.visits = [f.visit()]; clock += 10 * 60000; await f.sync();
+        assert.equal(f.row().outcome, 'present'); assert.equal(f.row().last_error, null);
+        assert.equal(f.row().error_count, 0); assert.equal(f.row().first_error_at, null);
+        clock += 86400000; f.state.visits = []; await f.sync();
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            clock += 10 * 60000; await f.sync();
+            assert.equal(f.row().error_count, attempt); assert.equal(alerts.length, attempt < 3 ? 0 : 1);
+        }
+        assert.equal(f.posts.length, 5); assert.equal(f.row().first_error_at, clock - 20 * 60000);
+    } finally { if (previousOwner === undefined) delete process.env.OWNER_USER_ID; else process.env.OWNER_USER_ID = previousOwner; restore(); }
+});
+
+test('cancellation errors alert after 24 hours from the first error rather than receipt opening', async () => {
+    const f = cancellationFixture(), previousOwner = process.env.OWNER_USER_ID;
+    process.env.OWNER_USER_ID = '999'; const alerts: string[] = [];
+    initOwnerAlerts({ sendMessage: async (_id: number, message: string) => { alerts.push(message); return { message_id: 1 }; } } as any);
+    try {
+        f.state.visits = [f.visit()]; f.state.reject = true;
+        clock += 25 * 3600000; await f.sync();
+        const firstErrorAt = clock;
+        assert.equal(f.posts.length, 1); assert.equal(alerts.length, 0);
+        assert.equal(f.row().first_error_at, firstErrorAt);
+        clock += 86400000; assert.ok(await f.sync());
+        assert.equal(f.posts.length, 2); assert.equal(f.row().error_count, 2); assert.equal(alerts.length, 1);
+        clock += 10 * 60000; await f.sync();
+        assert.equal(f.posts.length, 3); assert.equal(alerts.length, 1);
+    } finally { if (previousOwner === undefined) delete process.env.OWNER_USER_ID; else process.env.OWNER_USER_ID = previousOwner; restore(); }
+});
+
+test('a reviewed move that remains unverified for 24 hours stays open and alerts once', async () => {
+    const f = cancellationFixture(), previousOwner = process.env.OWNER_USER_ID;
+    process.env.OWNER_USER_ID = '999'; const alerts: string[] = [];
+    initOwnerAlerts({ sendMessage: async (_id: number, message: string) => { alerts.push(message); return { message_id: 1 }; } } as any);
+    try {
+        const movedStart = f.startAt + 3600000;
+        f.state.receipts = [{ ...f.state.receipts[0], state: 'verified_moved', reviewAction: 'verified_moved',
+            reviewedAt: clock, reviewedBy: 'operator', reviewReason: 'Visit moved', movedStartAt: movedStart,
+            movedEndAt: movedStart + 1800000, movedTelemedicine: true }];
+        clock += 86400000 - 1; assert.ok(await f.sync()); assert.equal(alerts.length, 0);
+        clock++; assert.ok(await f.sync()); assert.ok(f.row()); assert.equal(f.row().outcome, 'verified_move_pending');
+        clock += 86400000; assert.ok(await f.sync());
+        assert.equal(alerts.length, 1); assert.equal(f.posts.length, 0);
+        for (const value of [String(f.accountId), String(f.reservationId),
+            DateTime.fromMillis(f.startAt, { zone: BOOKING_ZONE }).toFormat('dd.MM.yyyy HH:mm'),
+            DateTime.fromMillis(movedStart, { zone: BOOKING_ZONE }).toFormat('dd.MM.yyyy HH:mm')])
+            assert.ok(alerts[0].includes(value));
+    } finally { if (previousOwner === undefined) delete process.env.OWNER_USER_ID; else process.env.OWNER_USER_ID = previousOwner; restore(); }
+});
+
+test('no pending receipt triggers no reservation fetches or review POSTs', async () => {
+    const f = cancellationFixture();
+    try {
+        f.state.receipts = [];
+        await f.sync(); clock += 10 * 60000; await f.sync();
+        assert.equal(f.fetches.length, 0); assert.equal(f.posts.length, 0); assert.equal(f.row().checks, 0);
     } finally { restore(); }
 });

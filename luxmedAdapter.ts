@@ -517,6 +517,19 @@ export async function luxmedCancellationReceipts(accountId: number): Promise<Lux
     return sidecarRequest<LuxmedCancellationReceipt[]>('GET', `/api/v1/accounts/${accountId}/visits/cancellation-receipts`);
 }
 
+export interface CancellationReviewBody {
+    expectedStartAt: number;
+    action: 'confirmed_cancelled' | 'verified_still_reserved' | 'verified_moved';
+    operator: string;
+    reason: string;
+    providerRequestSettled: boolean;
+    cancellationStatusVerified: boolean;
+    expectedMovedStartAt?: number;
+}
+export async function luxmedReviewCancellation(accountId: number, reservationId: number, body: CancellationReviewBody): Promise<void> {
+    await sidecarRequest('POST', `/api/v1/accounts/${accountId}/visits/cancellation-receipts/${reservationId}/review`, body);
+}
+
 export async function luxmedAcknowledgeMovedVisit(accountId: number, reservationId: number,
     expectedStartAt: number, expectedMovedStartAt: number): Promise<void> {
     await sidecarRequest('POST', `/api/v1/accounts/${accountId}/visits/cancellation-receipts/${reservationId}/acknowledge-move`,

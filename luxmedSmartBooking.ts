@@ -1,19 +1,21 @@
 import { DateTime } from 'luxon';
 import { BOOKING_ZONE, busyIntervals, evaluateSlot, expandRule, usableEstimate, validBookingTimeRange, zonedTime, type BusyInterval, type FeasibleSlot, type Slot, type TravelQuery } from './luxmedAvailability';
-import { smartStore, SmartBookingStore, digest, requiresPreparation, snapshotCovers, snapshotUsable, type BookingAttempt, type ReservationCoverage } from './luxmedSmartStore';
+import { smartStore, SmartBookingStore, digest, requiresPreparation, snapshotCovers, snapshotUsable, type BookingAttempt, type ReservationCoverage, type ReservationSnapshot } from './luxmedSmartStore';
 import { TravelCache, queueTravelRequest } from './luxmedTravel';
 import { rankWithJev } from './luxmedJev';
 import { providerStreetMatches, providerCityMatches, resolveStreetAddress } from './googleRoutes';
-import { LuxmedApiError, luxmedCapabilities, luxmedGetReserved, luxmedGetDoctors, luxmedGetCities, luxmedGetServices, luxmedGetMonitorings, luxmedBookSlot, luxmedBookingAttempt, luxmedAcknowledgeBookingAttempt, luxmedLegacyBookingBarrier, luxmedAcknowledgeLegacyBooking, luxmedCancellationReceipts, luxmedAcknowledgeMovedVisit, type BookingOutcome, type BookingReservationFact, type LuxmedTerm, type LuxmedEvent } from './luxmedAdapter';
+import { LuxmedApiError, luxmedCapabilities, luxmedGetReserved, luxmedGetDoctors, luxmedGetCities, luxmedGetServices, luxmedGetMonitorings, luxmedBookSlot, luxmedBookingAttempt, luxmedAcknowledgeBookingAttempt, luxmedLegacyBookingBarrier, luxmedAcknowledgeLegacyBooking, luxmedCancellationReceipts, luxmedReviewCancellation, luxmedAcknowledgeMovedVisit, type BookingOutcome, type BookingReservationFact, type LuxmedTerm, type LuxmedEvent, type LuxmedCancellationReceipt, type CancellationReviewBody } from './luxmedAdapter';
 import { providerIdentityFingerprint, selectedDoctorNames, uniqueCityName, uniqueServiceName } from './luxmedProviderIdentity';
 import { rowToMonitoringConfig, type LuxmedMonitoringConfig } from './userStore';
 import { notifyOwner } from './ownerAlerts';
+import { recordEvent } from './eventLog';
 
 export const smartDependencies = {
     capabilities: luxmedCapabilities, reserved: luxmedGetReserved, doctors: luxmedGetDoctors, cities: luxmedGetCities, services: luxmedGetServices, monitorings: luxmedGetMonitorings,
     book: luxmedBookSlot, attempt: luxmedBookingAttempt, acknowledgeAttempt: luxmedAcknowledgeBookingAttempt,
     legacyBarrier: luxmedLegacyBookingBarrier,
     acknowledgeLegacy: luxmedAcknowledgeLegacyBooking, cancellations: luxmedCancellationReceipts,
+    reviewCancellation: luxmedReviewCancellation,
     acknowledgeMove: luxmedAcknowledgeMovedVisit, resolve: resolveStreetAddress,
 };
 export function smartBookingTimezoneIssue(zone: string): string | null {
@@ -119,6 +121,7 @@ export class SmartBookingCoordinator {
     private accounts = new Set<number>();
     private users = new Set<number>();
     private snapshots = new Map<number, Promise<void>>();
+    private reservationObservations = new Map<number, ReservationSnapshot>();
     private dictionaries = new Map<string, { expires: number; ids: Set<number> }>();
     private cityNames = new Map<string, { expires: number; name: string }>();
     private legacyMonitorCache = new Map<number, { expires: number; active: boolean }>();
@@ -195,6 +198,74 @@ export class SmartBookingCoordinator {
         }
         return cached.active ? 'An existing LuxMed automatic monitor is still active on this account. Smart booking waits until it is enrolled or stopped.' : null;
     }
+    private async reviewCancellation(receipt: LuxmedCancellationReceipt): Promise<void> {
+        const { accountId, reservationId, startAt } = receipt;
+        const review = this.store.db.prepare(`SELECT opened_at,first_missing_at,outcome FROM luxmed_cancellation_reviews
+            WHERE account_id=? AND reservation_id=? AND start_at=?`).get(accountId, reservationId, startAt) as
+            { opened_at: number; first_missing_at: number | null; outcome: string | null };
+        if (['confirmed_cancelled', 'verified_still_reserved'].includes(review.outcome || '') || this.store.authError(accountId)
+            || !this.store.pollDue(accountId, `cancellation:${reservationId}:${startAt}`, 10 * 60000)) return;
+        const step = (outcome: string, error: string | null = null) => {
+            const now = Date.now();
+            const streak = this.store.db.prepare(`UPDATE luxmed_cancellation_reviews SET outcome=?,outcome_at=?,last_error=?,
+                error_count=CASE WHEN ? IS NULL THEN 0 ELSE error_count+1 END,
+                first_error_at=CASE WHEN ? IS NULL THEN NULL ELSE COALESCE(first_error_at,?) END
+                WHERE account_id=? AND reservation_id=? AND start_at=? RETURNING error_count,first_error_at`)
+                .get(outcome, now, error, error, error, now, accountId, reservationId, startAt) as
+                { error_count: number; first_error_at: number | null };
+            recordEvent('luxmed_cancellation_review', error ? 'warn' : 'info', {
+                ref: `${accountId}:${reservationId}:${startAt}`, data: { accountId, reservationId, startAt, outcome, error },
+            });
+            return streak;
+        };
+        try {
+            const coverage = reservationCoverage(startAt, startAt + 60000);
+            await this.refreshReservations(accountId, coverage);
+            // Saved booking snapshots retain missing visits. Only the raw verified feed can prove absence.
+            const snapshot = this.reservationObservations.get(accountId);
+            if (!snapshotUsable(snapshot || null, coverage.from, coverage.to, Date.now(), 60000)) {
+                step('snapshot_unusable'); return;
+            }
+            const facts = reservationBaselineFacts(snapshot!.value as LuxmedEvent[]);
+            const visit = facts.find(event => event.reservationId === reservationId);
+            const fetchedAt = snapshot!.fetchedAt;
+            this.store.db.prepare(`UPDATE luxmed_cancellation_reviews SET checks=checks+1,
+                first_missing_at=CASE WHEN ? THEN NULL ELSE COALESCE(first_missing_at,?) END,
+                last_present_at=CASE WHEN ? THEN ? ELSE last_present_at END
+                WHERE account_id=? AND reservation_id=? AND start_at=?`)
+                .run(visit ? 1 : 0, fetchedAt, visit ? 1 : 0, fetchedAt, accountId, reservationId, startAt);
+            let action: CancellationReviewBody['action'];
+            let reason: string;
+            if (!visit) {
+                if (review.first_missing_at === null || fetchedAt - review.first_missing_at < 10 * 60000) {
+                    step('missing'); return;
+                }
+                action = 'confirmed_cancelled';
+                reason = `Reservation absent in verified fetches at ${new Date(review.first_missing_at).toISOString()} and ${new Date(fetchedAt).toISOString()}.`;
+            } else if (visit.startAt !== startAt) {
+                step('moved');
+                await notifyOwner(`luxmed_cancellation_moved:${accountId}:${reservationId}:${startAt}`,
+                    `LuxMed: аккаунт ${accountId}, бронь ${reservationId}. Начало изменилось с ${DateTime.fromMillis(startAt, { zone: BOOKING_ZONE }).toFormat('dd.MM.yyyy HH:mm')} на ${DateTime.fromMillis(visit.startAt, { zone: BOOKING_ZONE }).toFormat('dd.MM.yyyy HH:mm')}. Проверь перенос вручную.`, Infinity);
+                return;
+            } else {
+                if (Date.now() - review.opened_at < 6 * 3600000) { step('present'); return; }
+                action = 'verified_still_reserved';
+                reason = `Reservation still present at the expected start in verified fetch at ${new Date(fetchedAt).toISOString()}, over six hours after cancellation.`;
+            }
+            await this.api.reviewCancellation(accountId, reservationId, { expectedStartAt: startAt, action, operator: 'bot:auto',
+                reason, providerRequestSettled: true, cancellationStatusVerified: true });
+            step(action);
+            if (action === 'verified_still_reserved') await notifyOwner(`luxmed_cancellation_reserved:${accountId}:${reservationId}:${startAt}`,
+                `LuxMed: аккаунт ${accountId}, бронь ${reservationId}, начало ${DateTime.fromMillis(startAt, { zone: BOOKING_ZONE }).toFormat('dd.MM.yyyy HH:mm')}. Через 6 часов визит всё ещё в брони. Отмена не подтверждена.`, Infinity);
+        } catch (error) {
+            const lastError = error instanceof LuxmedApiError ? `${error.status || ''} ${error.code}: ${error.message}`.trim()
+                : error instanceof Error ? error.message : String(error);
+            const streak = step('error', lastError);
+            if (streak.error_count >= 3 || (streak.first_error_at !== null && Date.now() - streak.first_error_at >= 86400000))
+                await notifyOwner(`luxmed_cancellation_error:${accountId}:${reservationId}:${startAt}`,
+                    `LuxMed: аккаунт ${accountId}, бронь ${reservationId}, начало ${DateTime.fromMillis(startAt, { zone: BOOKING_ZONE }).toFormat('dd.MM.yyyy HH:mm')}. Проверка отмены не удаётся. Последняя ошибка: ${lastError}. Проверь визит вручную.`, Infinity);
+        }
+    }
     private async syncCancellationReceipts(accountId: number): Promise<string | null> {
         const receipts = await this.api.cancellations(accountId);
         if (!Array.isArray(receipts)) throw new Error('Sidecar cancellation receipts are incomplete.');
@@ -206,6 +277,7 @@ export class SmartBookingCoordinator {
             if (receipt.state === 'pending') {
                 pending = true;
                 this.store.cancellationReview(accountId, receipt.reservationId, receipt.startAt, true);
+                await this.reviewCancellation(receipt);
             }
             else if (!Number.isSafeInteger(receipt.reviewedAt) || receipt.reviewedAt! <= 0 || !receipt.reviewedBy?.trim() || !receipt.reviewReason?.trim())
                 throw new Error('Reviewed cancellation has no audit details.');
@@ -237,7 +309,20 @@ export class SmartBookingCoordinator {
                     && normalized(visit.clinic?.city) === normalized(receipt.movedClinicCity);
                 if (!snapshotUsable(snapshot, coverage.from, coverage.to, Date.now(), 60000) || !visit
                     || zonedTime(visit.dateTo || '') !== movedEnd || (visit.eventType === 'Telemedicine') !== receipt.movedTelemedicine
-                    || !sameClinic) { pending = true; continue; }
+                    || !sameClinic) {
+                    pending = true;
+                    this.store.cancellationReview(accountId, receipt.reservationId, receipt.startAt, true);
+                    const review = this.store.db.prepare(`SELECT opened_at FROM luxmed_cancellation_reviews
+                        WHERE account_id=? AND reservation_id=? AND start_at=?`).get(accountId, receipt.reservationId, receipt.startAt) as { opened_at: number };
+                    this.store.db.prepare(`UPDATE luxmed_cancellation_reviews SET outcome='verified_move_pending',outcome_at=?
+                        WHERE account_id=? AND reservation_id=? AND start_at=?`).run(Date.now(), accountId, receipt.reservationId, receipt.startAt);
+                    recordEvent('luxmed_cancellation_review', 'warn', { ref: `${accountId}:${receipt.reservationId}:${receipt.startAt}`,
+                        data: { accountId, reservationId: receipt.reservationId, startAt: receipt.startAt, movedStartAt: movedStart, outcome: 'verified_move_pending' } });
+                    if (Date.now() - Math.max(review.opened_at, receipt.reviewedAt!) >= 86400000)
+                        await notifyOwner(`luxmed_cancellation_unverified_move:${accountId}:${receipt.reservationId}:${receipt.startAt}`,
+                            `LuxMed: аккаунт ${accountId}, бронь ${receipt.reservationId}. Через 24 часа перенос с ${DateTime.fromMillis(receipt.startAt, { zone: BOOKING_ZONE }).toFormat('dd.MM.yyyy HH:mm')} на ${DateTime.fromMillis(movedStart!, { zone: BOOKING_ZONE }).toFormat('dd.MM.yyyy HH:mm')} не подтверждён в списке визитов. Проверь вручную.`, Infinity);
+                    continue;
+                }
                 this.store.recordMovedReservation(accountId, receipt.reservationId, receipt.startAt,
                     movedStart!, movedEnd!, receipt.movedTelemedicine!);
                 if (!receipt.acknowledgedAt) {
@@ -351,7 +436,11 @@ export class SmartBookingCoordinator {
         }
         const old = this.store.snapshot(accountId);
         if (!force && snapshotUsable(old, coverage.from, coverage.to, Date.now(), maxAgeMs)) return;
-        const job = this.api.reserved(accountId, coverage).then(value => { this.store.saveSnapshot(accountId, value, coverage); }).finally(() => this.snapshots.delete(accountId));
+        const job = this.api.reserved(accountId, coverage).then(value => {
+            this.store.saveSnapshot(accountId, value, coverage);
+            this.reservationObservations.set(accountId, { revision: digest(value), fetchedAt: Date.now(), value,
+                coveredFrom: coverage.from, coveredTo: coverage.to });
+        }).finally(() => this.snapshots.delete(accountId));
         this.snapshots.set(accountId, job); return job;
     }
     async refreshActiveReservations(configs: LuxmedMonitoringConfig[]): Promise<void> {
