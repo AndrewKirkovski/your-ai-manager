@@ -182,12 +182,23 @@ export interface StreamRequest {
     forbidToolUse?: boolean;
 }
 
+export interface TokenUsage {
+    input_tokens: number;
+    output_tokens: number;
+    cache_creation_tokens?: number;
+    cache_read_tokens?: number;
+    stop_reason?: string;
+}
+
 export interface CompletionRequest {
     systemPrompt?: string;
     messages: ProviderMessage[];
     maxTokens: number;
     model: string;
     effort?: Effort;
+    purpose?: string;
+    userId?: number;
+    onUsage?: (usage: TokenUsage) => void;
 }
 
 // --- Provider interface ---

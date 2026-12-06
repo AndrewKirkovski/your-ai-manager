@@ -152,8 +152,14 @@ export class OpenAIProvider implements AIProvider {
         });
 
         const choice = response.choices[0];
+        if (response.usage) request.onUsage?.({
+            input_tokens: response.usage.prompt_tokens - (response.usage.prompt_tokens_details?.cached_tokens ?? 0),
+            output_tokens: response.usage.completion_tokens,
+            cache_read_tokens: response.usage.prompt_tokens_details?.cached_tokens ?? 0,
+            stop_reason: choice?.finish_reason ?? 'unknown',
+        });
         const text = choice?.message?.content || '';
-        if (!text.trim() || choice?.finish_reason === 'length' || choice?.finish_reason === 'content_filter') {
+        if (!text.trim() || choice?.finish_reason === 'length' || choice?.finish_reason === 'content_filter' || choice?.message?.refusal) {
             throw new Error(`Completion unusable: finish_reason=${choice?.finish_reason}`);
         }
         return text;

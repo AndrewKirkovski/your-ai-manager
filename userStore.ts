@@ -26,6 +26,13 @@ export function setBotState(key: string, value: string): void {
         .run(key, value, new Date(Date.now()).toISOString());
 }
 
+/** Tasks whose reminder cannot run during a provider outage. */
+export function getHeldProviderTasks(now: number): { userId: number; id: string; name: string; dueAt: string | null }[] {
+    return db.prepare(`SELECT user_id AS userId, id, name, due_at AS dueAt FROM tasks
+        WHERE (status='pending' AND ping_at<=?) OR status='needs_replanning' ORDER BY due_at, ping_at`)
+        .all(new Date(now).toISOString()) as { userId: number; id: string; name: string; dueAt: string | null }[];
+}
+
 export function isUserUnreachable(userId: number): boolean {
     return !!(db.prepare('SELECT unreachable_at FROM users WHERE user_id=?').get(userId) as { unreachable_at: string | null } | undefined)?.unreachable_at;
 }
@@ -33,7 +40,6 @@ export function isUserUnreachable(userId: number): boolean {
 /** Returns true only for the first failure after the user was reachable. */
 export function setUserUnreachable(userId: number, reason: string): boolean {
     return db.transaction(() => {
-        db.prepare('INSERT OR IGNORE INTO users(user_id) VALUES (?)').run(userId);
         return db.prepare(`UPDATE users SET unreachable_at=?,unreachable_reason=?
             WHERE user_id=? AND unreachable_at IS NULL`).run(new Date(Date.now()).toISOString(), reason, userId).changes === 1;
     })();
@@ -101,6 +107,9 @@ export type Task = {
     annoyance: AnnoyanceLevel;
     pingAt: Date;
     postponeCount: number;
+    undeliveredCount?: number;
+    unansweredPings?: number;
+    closedReason?: string;
     createdAt: Date;
 };
 
@@ -151,6 +160,9 @@ interface TaskRow {
     annoyance: string;
     ping_at: string;
     postpone_count: number;
+    undelivered_count: number;
+    unanswered_pings: number;
+    closed_reason: string | null;
     created_at: string;
 }
 
@@ -251,6 +263,9 @@ function rowToTask(row: TaskRow): Task {
         annoyance: row.annoyance as AnnoyanceLevel,
         pingAt: new Date(row.ping_at),
         postponeCount: row.postpone_count,
+        undeliveredCount: row.undelivered_count,
+        unansweredPings: row.unanswered_pings,
+        closedReason: row.closed_reason ?? undefined,
         createdAt: new Date(row.created_at),
     };
 }
@@ -304,13 +319,14 @@ const stmts = {
     getTasksByUser: db.prepare<[number], TaskRow>('SELECT * FROM tasks WHERE user_id = ?'),
     getTaskById: db.prepare<[string, number], TaskRow>('SELECT * FROM tasks WHERE id = ? AND user_id = ?'),
     insertTask: db.prepare(`
-        INSERT INTO tasks (id, user_id, name, routine_id, due_at, requires_action, status, annoyance, ping_at, postpone_count, created_at)
-        VALUES (@id, @user_id, @name, @routine_id, @due_at, @requires_action, @status, @annoyance, @ping_at, @postpone_count, @created_at)
+        INSERT INTO tasks (id, user_id, name, routine_id, due_at, requires_action, status, annoyance, ping_at, postpone_count, created_at, undelivered_count, unanswered_pings, closed_reason)
+        VALUES (@id, @user_id, @name, @routine_id, @due_at, @requires_action, @status, @annoyance, @ping_at, @postpone_count, @created_at, @undelivered_count, @unanswered_pings, @closed_reason)
     `),
     updateTask: db.prepare(`
         UPDATE tasks SET name=@name, routine_id=@routine_id, due_at=@due_at,
         requires_action=@requires_action, status=@status, annoyance=@annoyance,
-        ping_at=@ping_at, postpone_count=@postpone_count
+        ping_at=@ping_at, postpone_count=@postpone_count,
+        undelivered_count=@undelivered_count, unanswered_pings=@unanswered_pings, closed_reason=@closed_reason
         WHERE id=@id AND user_id=@user_id
     `),
     deleteTask: db.prepare('DELETE FROM tasks WHERE id = ? AND user_id = ?'),
@@ -623,6 +639,9 @@ export async function addUserTask(userId: number, task: Task): Promise<void> {
         ping_at: task.pingAt.toISOString(),
         postpone_count: task.postponeCount,
         created_at: task.createdAt.toISOString(),
+        undelivered_count: task.undeliveredCount ?? 0,
+        unanswered_pings: task.unansweredPings ?? 0,
+        closed_reason: task.closedReason ?? null,
     });
 }
 
@@ -644,6 +663,9 @@ export async function updateUserTask(userId: number, taskId: string, updateFn: (
         annoyance: task.annoyance,
         ping_at: task.pingAt.toISOString(),
         postpone_count: task.postponeCount,
+        undelivered_count: task.undeliveredCount ?? 0,
+        unanswered_pings: task.unansweredPings ?? 0,
+        closed_reason: task.closedReason ?? null,
     });
 }
 

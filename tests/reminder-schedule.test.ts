@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+import ts from 'typescript';
 import { blankUser, fakeBot, scriptedProvider, textTurn, toolTurn } from './ai-fixture.ts';
 
 process.env.DB_PATH = ':memory:';
 const { AIService, messagesSinceUserWrote } = await import('../aiService.ts');
 const { BATCH_REMINDER_PROMPT, HISTORY_COMPACTION_PROMPT } = await import('../constants.ts');
 const { nextPingFloor, settleRemindedTask, UpdateTask } = await import('../tools.tasks.ts');
-const { addMessageToHistory, addUserTask, getTask, setUser } = await import('../userStore.ts');
+const { addMessageToHistory, addUserTask, getTask, setUser, updateUserTask, noteInbound } = await import('../userStore.ts');
 
 const DAY_MS = 24 * 60 * 60_000;
 const NOW = new Date('2026-11-05T10:00:00Z');
@@ -56,30 +59,41 @@ test('a task the model left unscheduled goes back to pending at the floor', asyn
     assert.equal(settled?.pingAt.getTime(), NOW.getTime() + 7 * DAY_MS);
 });
 
-test('a high task the model left unscheduled still re-pings within minutes', async () => {
+test('a high task the model left unscheduled doubles its first gap', async () => {
     const { userId, id } = await task({ status: 'needs_replanning', annoyance: 'high' });
     await settleRemindedTask(userId, id, NOW);
-    assert.equal((await getTask(userId, id))?.pingAt.getTime(), NOW.getTime() + 4 * 60_000);
+    assert.equal((await getTask(userId, id))?.pingAt.getTime(), NOW.getTime() + 8 * 60_000);
 });
 
 test('a reminder that never reached the user retries soon, with no floor', async () => {
     const { userId, id } = await task({ status: 'needs_replanning' });
-    await settleRemindedTask(userId, id, NOW, false);
+    await settleRemindedTask(userId, id, NOW, 'undelivered');
     const settled = await getTask(userId, id);
     assert.equal(settled?.status, 'pending');
     assert.equal(settled?.pingAt.getTime(), NOW.getTime() + 150 * 60_000);
 });
 
-test('a failed turn leaves a task the user has since moved alone', async () => {
-    const chosen = new Date(NOW.getTime() + 3_600_000);
-    const { userId, id } = await task({ pingAt: chosen });
-    await settleRemindedTask(userId, id, NOW, false);
-    assert.equal((await getTask(userId, id))?.pingAt.getTime(), chosen.getTime());
+test('held and undelivered reminders preserve completed, failed, cancelled and rescheduled tasks', async () => {
+    const db = (await import('../database.ts')).default;
+    for (const outcome of ['held', 'undelivered'] as const) {
+        for (const status of ['completed', 'failed', 'cancelled', 'pending'] as const) {
+            const {userId, id} = await task({status: 'needs_replanning', undeliveredCount: 2, unansweredPings: 4});
+            const original = (await getTask(userId, id))!.pingAt;
+            await updateUserTask(userId, id, t => {
+                t.status = status;
+                t.pingAt = new Date(NOW.getTime() + 2 * DAY_MS);
+            });
+            const before = await getTask(userId, id);
+            await settleRemindedTask(userId, id, NOW, outcome, original);
+            assert.deepEqual(await getTask(userId, id), before, `${outcome}: ${status}`);
+            assert.deepEqual(db.prepare('SELECT type FROM bot_events WHERE ref=?').all(id), []);
+        }
+    }
 });
 
 test('an unknown annoyance value still settles', async () => {
     const { userId, id } = await task({ status: 'needs_replanning', annoyance: 'medium' as never });
-    await settleRemindedTask(userId, id, NOW, false);
+    await settleRemindedTask(userId, id, NOW, 'undelivered');
     assert.equal((await getTask(userId, id))?.pingAt.getTime(), NOW.getTime() + 45 * 60_000);
 });
 
@@ -88,6 +102,65 @@ test('a deadline task keeps the ping the model chose', async () => {
     const { userId, id } = await task({ pingAt: chosen, dueAt: new Date(NOW.getTime() + 5 * DAY_MS) });
     await settleRemindedTask(userId, id, NOW);
     assert.equal((await getTask(userId, id))?.pingAt.getTime(), chosen.getTime());
+});
+
+test('undelivered reminders back off and cancel on the third failed delivery', async () => {
+    const {userId, id} = await task({status: 'needs_replanning', annoyance: 'high'});
+    let now = NOW;
+    for (let n = 1; n <= 3; n++) {
+        await updateUserTask(userId, id, t => { t.status = 'needs_replanning'; });
+        await settleRemindedTask(userId, id, now, 'undelivered');
+        const fresh = (await getTask(userId, id))!;
+        assert.equal(fresh.undeliveredCount, n);
+        assert.equal(fresh.unansweredPings, 0);
+        if (n < 3) {
+            assert.equal(fresh.status, 'pending');
+            assert.equal(fresh.pingAt.getTime() - now.getTime(), 4 * 60_000 * 2 ** (n - 1));
+            now = fresh.pingAt;
+        } else {
+            assert.equal(fresh.status, 'cancelled');
+            assert.equal(fresh.closedReason, 'undelivered_cap');
+        }
+    }
+    const db = (await import('../database.ts')).default;
+    const events = db.prepare('SELECT type FROM bot_events WHERE ref=? ORDER BY id').all(id) as {type: string}[];
+    assert.deepEqual(events.map(e => e.type), ['reminder_undelivered', 'reminder_undelivered', 'reminder_undelivered', 'reminder_cap']);
+});
+
+test('held reminders keep their original ping and count nothing', async () => {
+    const original = new Date(NOW.getTime() - 1000);
+    const {userId, id} = await task({status: 'needs_replanning', pingAt: original, undeliveredCount: 2, unansweredPings: 4});
+    await updateUserTask(userId, id, t => { t.pingAt = new Date(NOW.getTime() + DAY_MS); });
+    await settleRemindedTask(userId, id, NOW, 'held', original);
+    const fresh = (await getTask(userId, id))!;
+    assert.equal(fresh.status, 'pending');
+    assert.equal(fresh.pingAt.getTime(), original.getTime());
+    assert.equal(fresh.undeliveredCount, 2);
+    assert.equal(fresh.unansweredPings, 4);
+});
+
+test('unanswered high-annoyance gaps double until the seven-day cap', async () => {
+    const {userId, id} = await task({status: 'needs_replanning', annoyance: 'high'});
+    let now = NOW;
+    for (let n = 1; n <= 14; n++) {
+        await updateUserTask(userId, id, t => { t.status = 'needs_replanning'; });
+        await settleRemindedTask(userId, id, now, 'delivered');
+        const fresh = (await getTask(userId, id))!;
+        assert.equal(fresh.unansweredPings, n);
+        assert.equal(fresh.pingAt.getTime() - now.getTime(), Math.min(7 * DAY_MS, 4 * 60_000 * 2 ** n));
+        now = fresh.pingAt;
+    }
+    noteInbound(userId);
+    await updateUserTask(userId, id, t => { t.status = 'needs_replanning'; });
+    await settleRemindedTask(userId, id, now, 'delivered');
+    assert.equal((await getTask(userId, id))!.pingAt.getTime() - now.getTime(), 8 * 60_000);
+});
+
+test('delivered reminders reset failed deliveries', async () => {
+    const {userId, id} = await task({status: 'needs_replanning', undeliveredCount: 2});
+    await settleRemindedTask(userId, id, NOW, 'delivered');
+    assert.equal((await getTask(userId, id))!.undeliveredCount, 0);
+    assert.equal((await getTask(userId, id))!.unansweredPings, 1);
 });
 
 test('a ping set from chat is not held to the floor', async () => {
@@ -154,4 +227,25 @@ test('the reminder prompt shows unanswered messages and asks for something new',
 
 test('the summarizer is no longer told to keep counts', () => {
     assert.doesNotMatch(HISTORY_COMPACTION_PROMPT('range', 'messages'), /N times/);
+});
+
+test('chat context asks for action reminders but leaves queued heads-up tasks to their reminder', async () => {
+    const {userId, id} = await task({status: 'needs_replanning', name: 'action reminder'});
+    await addUserTask(userId, {
+        ...(await getTask(userId, id))!, id: 'queued-heads-up', name: 'heads-up reminder', requiresAction: false,
+    });
+    const source = ts.createSourceFile('index.ts', await readFile(new URL('../index.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
+    const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'getCurrentInfo');
+    assert.ok(declaration);
+    const code = ts.transpileModule(declaration.getText(source), {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText;
+    const store = await import('../userStore.ts');
+    const getCurrentInfo = vm.runInNewContext(`${code}\ngetCurrentInfo`, {
+        console, getUser: store.getUser, getAllRoutines: store.getAllRoutines, getAllTasks: store.getAllTasks,
+        getTodayStats: async () => [], getAllUserMemoryRecords: async () => ({}),
+        stripSystemTags: (text: string) => text, formatMemoryBlock: () => '',
+        formatDateHuman: (date: Date) => date.toISOString(), formatDateWithOffset: (date: Date) => date.toISOString(),
+    });
+    const context = await getCurrentInfo(userId);
+    assert.match(context, /Tasks awaiting a reminder decision[\s\S]*name: action reminder/);
+    assert.doesNotMatch(context, /heads-up reminder|queued-heads-up/);
 });

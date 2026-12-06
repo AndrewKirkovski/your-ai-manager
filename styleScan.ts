@@ -4,12 +4,14 @@ import {
     updateUserMemory,
     countUserMessagesSince,
     getUserMessagesSince,
+    recordAITokens,
 } from './userStore';
 import {STYLE_SCAN_PROMPT} from './constants';
 import {ROUTE_EFFORT} from './aiProvider';
 import type {AIProvider} from './aiProvider';
 import {stripSystemTags} from './telegramFormat';
 import {recordEvent} from './eventLog';
+import {isProviderDown} from './providerHealth';
 
 const STYLE_KEY = 'communication_style';
 const ADHD_KEY = 'adhd_reactions';
@@ -54,10 +56,12 @@ export async function runStyleScan(provider: AIProvider, model: string): Promise
     let scanned = 0;
     let failed = 0, skipped = 0, unchanged = 0;
     try {
+        if (isProviderDown()) { skipped++; return 0; }
         const users = await getAllUsers();
         console.log(`🎭 Style scan started for ${users.length} user(s)`);
 
         for (const user of users) {
+            if (isProviderDown()) { skipped++; break; }
             try {
                 const styleMem = await getUserMemoryRecord(user.userId, STYLE_KEY);
                 const adhdMem = await getUserMemoryRecord(user.userId, ADHD_KEY);
@@ -85,6 +89,12 @@ export async function runStyleScan(provider: AIProvider, model: string): Promise
                 // Thinking counts toward maxTokens and can't be turned off on current models.
                 const response = await provider.completeChat({
                     model,
+                    userId: user.userId,
+                    purpose: 'style-scan',
+                    onUsage: usage => {
+                        void recordAITokens(user.userId, usage.input_tokens, usage.output_tokens, 'style-scan', model, usage.cache_read_tokens, usage.cache_creation_tokens)
+                            .catch(error => console.warn('[style-scan] token accounting failed:', error));
+                    },
                     maxTokens: 6000,
                     effort: ROUTE_EFFORT['style-scan'],
                     messages: [{role: 'user', content: prompt}],

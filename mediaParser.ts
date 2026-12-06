@@ -16,6 +16,7 @@ import { gatherAllPackEmojis } from './stickerSetCache';
 import { extractFramesFromWebm, stitchFramesHorizontal } from './stickerFrames';
 import { renderTgsFrames } from './tgsRenderer';
 import sharp from 'sharp';
+import {reportProviderError} from './providerHealth';
 
 // ============== TYPE DEFINITIONS ==============
 
@@ -408,7 +409,10 @@ export class MediaParser {
                 ]
             }],
             max_tokens: maxTokens ?? this.maxImageTokens
-        }, { timeout: VISION_TIMEOUT_MS });
+        }, { timeout: VISION_TIMEOUT_MS }).catch(async error => {
+            await reportProviderError(error);
+            throw error;
+        });
         recordVisionUsage(response, purpose, userId, this.visionModel);
         return response.choices[0]?.message?.content || 'Unable to analyze image';
     }
@@ -712,7 +716,10 @@ export class MediaParser {
                 ],
             }],
             max_tokens: this.maxStickerTokens,
-        }, { timeout: VISION_TIMEOUT_MS });
+        }, { timeout: VISION_TIMEOUT_MS }).catch(async error => {
+            await reportProviderError(error);
+            throw error;
+        });
         recordVisionUsage(response, 'vision_sticker', userId, this.visionModel);
         return response.choices[0]?.message?.content || 'Unable to analyze sticker';
     }
@@ -739,7 +746,10 @@ export class MediaParser {
                 ],
             }],
             max_tokens: Math.max(this.maxStickerTokens, 350),
-        }, { timeout: VISION_TIMEOUT_MS });
+        }, { timeout: VISION_TIMEOUT_MS }).catch(async error => {
+            await reportProviderError(error);
+            throw error;
+        });
         recordVisionUsage(response, isVideo ? 'vision_video_sticker' : 'vision_animated_sticker', userId, this.visionModel);
         return response.choices[0]?.message?.content || 'Unable to analyze animated sticker';
     }

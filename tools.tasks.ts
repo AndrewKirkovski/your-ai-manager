@@ -1,6 +1,7 @@
 // Define the GetTaskById tool
 import {Tool} from "./tool.types";
 import {textify} from "./telegramFormat";
+import {recordEvent} from './eventLog';
 
 /** Throw if a date-time tool arg doesn't parse. Without this, `new Date(garbage)`
  * silently yields Invalid Date and the task never fires again — invisible in
@@ -37,30 +38,55 @@ export function nextPingFloor(task: Pick<Task, 'dueAt' | 'routineId' | 'annoyanc
     return floor ? new Date(Math.floor((now.getTime() + floor) / 60_000) * 60_000) : null;
 }
 
-/** Runs after a reminder turn, never after a chat turn, so a ping the user asked
- * for ("напомни через час") is left alone. The floor applies only when the reminder
- * reached the user: one they never saw retries soon, and a failed turn may be running
- * over a task the user has since moved, so it leaves pending tasks alone. */
-export async function settleRemindedTask(userId: number, taskId: string, now: Date = new Date(), delivered = true): Promise<void> {
-    const fresh = await getTask(userId, taskId);
-    if (!fresh) return;
-    const floor = delivered ? nextPingFloor(fresh, now) : null;
+export type ReminderOutcome = 'delivered' | 'undelivered' | 'held';
 
-    if (fresh.status === 'needs_replanning') {
-        const pingAt = floor ?? new Date(now.getTime() + (REPING_MS[fresh.annoyance] ?? REPING_MS.med));
-        await updateUserTask(userId, taskId, (t) => {
-            if (t.status !== 'needs_replanning') return;
+/** Only reminder turns settle tasks. Chat tools keep the ping the user requested.
+ * originalPingAt is captured before the turn, before the model can reschedule it. */
+export async function settleRemindedTask(userId: number, taskId: string, now: Date = new Date(), outcome: ReminderOutcome = 'delivered', originalPingAt?: Date): Promise<void> {
+    let found = false;
+    let capped = false;
+    await updateUserTask(userId, taskId, t => {
+        if (outcome !== 'delivered' && t.status !== 'needs_replanning') return;
+        found = true;
+        if (outcome === 'held') {
             t.status = 'pending';
-            t.pingAt = pingAt;
-        });
-        console.log(`♻️ Reset un-rescheduled task to pending (until ${pingAt.toISOString()}):`, { userId, taskId, name: fresh.name });
-    } else if (fresh.status === 'pending' && floor && fresh.pingAt < floor) {
-        const chosen = fresh.pingAt.getTime();
-        await updateUserTask(userId, taskId, (t) => {
-            if (t.status === 'pending' && t.pingAt.getTime() === chosen) t.pingAt = floor;
-        });
-        console.log(`⏳ Moved a too-early ping out to the floor (${floor.toISOString()}):`, { userId, taskId, name: fresh.name });
-    }
+            t.pingAt = originalPingAt ?? t.pingAt;
+            return;
+        }
+        const baseGap = REPING_MS[t.annoyance] ?? REPING_MS.med;
+        if (outcome === 'undelivered') {
+            t.undeliveredCount = (t.undeliveredCount ?? 0) + 1;
+            if (t.undeliveredCount >= 3) {
+                t.status = 'cancelled';
+                t.closedReason = 'undelivered_cap';
+                capped = true;
+            } else {
+                t.status = 'pending';
+                t.pingAt = new Date(now.getTime() + baseGap * 2 ** (t.undeliveredCount - 1));
+            }
+            return;
+        }
+        t.undeliveredCount = 0;
+        t.unansweredPings = (t.unansweredPings ?? 0) + 1;
+        if (t.status !== 'pending' && t.status !== 'needs_replanning') return;
+        if (!t.requiresAction) {
+            t.status = 'completed';
+            return;
+        }
+        let floor = nextPingFloor(t, now);
+        if (!t.dueAt && !t.routineId) {
+            const gap = Math.min(7 * DAY_MS, baseGap * 2 ** t.unansweredPings);
+            floor = new Date(Math.max(floor?.getTime() ?? 0, now.getTime() + gap));
+        }
+        if (t.status === 'needs_replanning') {
+            t.status = 'pending';
+            t.pingAt = floor ?? new Date(now.getTime() + baseGap);
+        } else if (floor && t.pingAt < floor) {
+            t.pingAt = floor;
+        }
+    });
+    if (found) recordEvent(`reminder_${outcome}`, outcome === 'undelivered' ? 'warn' : 'info', {userId, ref: taskId});
+    if (capped) recordEvent('reminder_cap', 'warn', {userId, ref: taskId, data: {reason: 'undelivered_cap'}});
 }
 import {
     addUserTask,

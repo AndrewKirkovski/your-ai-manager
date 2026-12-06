@@ -252,6 +252,14 @@ export class AnthropicProvider implements AIProvider {
             messages,
         });
 
+        if (response.usage) request.onUsage?.({
+            input_tokens: response.usage.input_tokens,
+            output_tokens: response.usage.output_tokens,
+            cache_creation_tokens: response.usage.cache_creation_input_tokens ?? 0,
+            cache_read_tokens: response.usage.cache_read_input_tokens ?? 0,
+            stop_reason: response.stop_reason ?? 'unknown',
+        });
+
         // Extract text from content blocks
         const textBlocks = response.content.filter(
             (b): b is Anthropic.TextBlock => b.type === 'text'

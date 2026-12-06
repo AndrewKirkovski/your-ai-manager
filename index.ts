@@ -10,6 +10,8 @@ import { recordEvent, pruneEvents } from './eventLog';
 import { initOwnerAlerts } from './ownerAlerts';
 import { proactiveBlock, handleMyChatMember } from './deliveryPolicy';
 import { noteInbound } from './userStore';
+import { withProviderHealth, isProviderDown, alertProviderDown, probeProvider } from './providerHealth';
+import { deliverReminderBatch } from './reminderDelivery';
 import OpenAI from 'openai';
 import cron from 'node-cron';
 import { initLuxmedMonitor, runLuxmedMonitoringCycle } from './luxmedMonitor';
@@ -26,15 +28,14 @@ import {
     GOAL_SET_PROMPT,
     GOAL_CLEAR_PROMPT,
     ERROR_MESSAGE_PROMPT,
-    DEFAULT_HELP_PROMPT, BATCH_REMINDER_PROMPT,
+    DEFAULT_HELP_PROMPT,
 } from './constants';
-import type { BatchReminderTask } from './constants';
 import {
     getUser,
     setUser,
     getAllUsers,
     getAllRoutines,
-    getAllTasks, getTask, Task, updateUserTask, getRecentMessageHistory,
+    getAllTasks, Task, updateUserTask,
     cleanupOldTasks,
     addImageToCache,
     getTrackedStatNames, getLatestStat, getStatCount,
@@ -44,14 +45,13 @@ import {
     isTokenConsentPending,
 } from "./userStore";
 import {addUserTask, generateShortId, addMessageToHistory} from './userStore';
-import {AIService, messagesSinceUserWrote} from './aiService';
+import {AIService} from './aiService';
 import {safeSend, stripSystemTags, textify} from './telegramFormat';
 import {runHistoryCompaction} from './historyCompaction';
 import {runStyleScan} from './styleScan';
 import {runCollisionFixer} from './taskCollisionFixer';
 import {CronExpressionParser} from 'cron-parser';
 import {formatDateHuman, formatDateWithOffset, formatCronHuman, getCurrentTime} from './dateUtils';
-import {nextPingFloor, settleRemindedTask} from './tools.tasks';
 import {initializeMediaParser, getMediaParser} from './mediaParser';
 import {initStatTools} from './tools.stats';
 import {initStickerCacheTools} from './tools.stickercache';
@@ -323,6 +323,7 @@ const bot = new TelegramBot(TELEGRAM_TOKEN, telegramBotOptions());
 initOwnerAlerts(bot);
 initLuxmedMonitor(bot);
 bot.on('my_chat_member', update => {
+    if (!isAllowedUser(update.from?.id)) return;
     void handleMyChatMember(update).catch(error => recordEvent('delivery_policy_failed', 'error', { data: String(error) }));
 });
 initSmartBookingTools(bot);
@@ -331,9 +332,9 @@ initSmartBookingTools(bot);
 startWebServer(bot);
 
 // AI provider (switchable via AI_PROVIDER env var)
-const provider: AIProvider = AI_PROVIDER_TYPE === 'anthropic'
+const provider: AIProvider = withProviderHealth(AI_PROVIDER_TYPE === 'anthropic'
     ? new AnthropicProvider(OPENAI_API_KEY)
-    : new OpenAIProvider(OPENAI_API_KEY, OPEN_AI_ENDPOINT);
+    : new OpenAIProvider(OPENAI_API_KEY, OPEN_AI_ENDPOINT));
 
 console.log(`🤖 AI provider: ${provider.name}`);
 
@@ -428,7 +429,7 @@ async function getCurrentInfo(userId: number, opts?: { userFacing?: boolean }): 
     try {
         const tasks = await getAllTasks(userId);
         pendingTasks = tasks.filter(t => t.status === 'pending');
-        replanningTasks = tasks.filter(t => t.status === 'needs_replanning');
+        replanningTasks = tasks.filter(t => t.status === 'needs_replanning' && t.requiresAction);
     } catch (e) { console.warn('[getCurrentInfo] tasks read failed:', e instanceof Error ? e.message : e); }
 
     let todayStatsStr = 'no stats tracked today';
@@ -566,9 +567,6 @@ async function replyToUser(
     }
 }
 
-// Enough rows to find what the bot said since the user last wrote.
-const REMINDER_HISTORY_ROWS = 8;
-
 // Check routines and tasks every minute. `isRunning` guard prevents overlap
 // if a slow AI call from a previous tick hasn't finished yet (otherwise two
 // ticks can stack and double-fire reminders).
@@ -582,6 +580,7 @@ cron.schedule('* * * * *', async () => {
     try {
 
     const now = getCurrentTime();
+    await alertProviderDown();
     const users = await getAllUsers();
 
     console.log('⏰ Checking routines and tasks for all users:', {
@@ -649,6 +648,8 @@ cron.schedule('* * * * *', async () => {
             }
         }
 
+        if (isProviderDown()) continue;
+
         // 2. Check pending tasks. ALL tasks due this tick for a user are
         //    reminded in ONE batch turn that groups related ones (e.g. several
         //    doctor appointments become a single line) — so the user gets one
@@ -675,7 +676,7 @@ cron.schedule('* * * * *', async () => {
             // while this closure is still queued (prevents double-fire). Per-task
             // fresh-read guard: skip anything a concurrent chat reply already
             // moved/completed. The recovery pass at the end of the closure resets
-            // any action task the model didn't reschedule, so pre-marking can't
+            // any task the model didn't reschedule, so pre-marking can't
             // strand a task in needs_replanning.
             const marked: Task[] = [];
             for (const dt of dueTasks) {
@@ -683,7 +684,7 @@ cron.schedule('* * * * *', async () => {
                 try {
                     await updateUserTask(user.userId, dt.id, (t) => {
                         if (t.status !== 'pending' || t.pingAt > nowDate) return;
-                        t.status = dt.requiresAction ? 'needs_replanning' : 'completed';
+                        t.status = 'needs_replanning';
                         ok = true;
                     });
                 } catch (error) {
@@ -698,108 +699,9 @@ cron.schedule('* * * * *', async () => {
             // ONE reminder turn for the whole batch. Fire-and-forget on the
             // per-user queue so this tick returns immediately (awaiting would
             // stall every user's tick behind one AI roundtrip).
-            if (marked.length > 0) void enqueuePerUser(user.userId, async () => {
-                try {
-                    // Re-verify each at RUN time — this closure may sit behind a
-                    // long chat reply whose tool calls completed/moved some of
-                    // these tasks. Keep only those still in the pre-marked state
-                    // with an unchanged pingAt.
-                    const survivors: Task[] = [];
-                    for (const dt of marked) {
-                        const expected = dt.requiresAction ? 'needs_replanning' : 'completed';
-                        const fresh = await getTask(user.userId, dt.id);
-                        if (fresh && fresh.status === expected
-                            && fresh.pingAt.getTime() === dt.pingAt.getTime()) {
-                            survivors.push(dt);
-                        }
-                    }
-                    if (survivors.length === 0) {
-                        console.log('⏭️ Batch reminder skipped — all tasks changed while queued:', { userId: user.userId });
-                        return;
-                    }
-
-                    const memory = await getCurrentInfo(user.userId);
-                    const anyAction = survivors.some(t => t.requiresAction);
-                    // One moment for the limit the model is shown and the limit
-                    // enforced after the turn, so obeying it never fails by seconds.
-                    const remindedAt = new Date();
-                    const batch: BatchReminderTask[] = survivors.map(t => ({
-                        id: t.id, name: t.name, requiresAction: t.requiresAction,
-                        annoyance: t.annoyance, dueAt: t.dueAt,
-                        // Heads-up tasks are complete after this reminder, so they have no next ping.
-                        earliestNextPing: t.requiresAction ? nextPingFloor(t, remindedAt) ?? undefined : undefined,
-                    }));
-
-                    const sinceUserWrote = messagesSinceUserWrote(await getRecentMessageHistory(user.userId, REMINDER_HISTORY_ROWS));
-
-                    let delivered = false;
-                    const result = await AIService.streamAIResponse({
-                        userId: user.userId,
-                        userMessage: BATCH_REMINDER_PROMPT(memory, batch, sinceUserWrote),
-                        systemPromptCachePrefix: getSystemPrompt(),
-                        systemPrompt: '', // memory inlined into the batch prompt
-                        bot,
-                        provider,
-                        model: OPEN_AI_MODEL,
-                        addUserToHistory: false,
-                        addAssistantToHistory: true,
-                        // Bot-initiated: proactive suppresses the never-silent
-                        // "повтори" fallback / consent-ask / 🐺 error line. The
-                        // visible-text floor + recovery below make sure that
-                        // silence never becomes a dropped task.
-                        proactive: true,
-                        // Tools only when the batch has an action task; the model
-                        // reschedules/fails those and just mentions heads-up ones.
-                        enableToolCalls: anyAction,
-                        // Schedule-only allowlist, mirroring the collision fixer.
-                        allowedTools: anyAction
-                            ? ['UpdateTask', 'MarkTaskFailed', 'MarkTaskComplete',
-                               'GetTaskById', 'GetTasksByIdList', 'GetTasksByStatus', 'GetTasksByRoutine']
-                            : undefined,
-                        purpose: 'task-reminder',
-                        onTextDelivered: () => { delivered = true; },
-                    });
-
-                    // Visible-text floor for the whole batch: if the turn emitted
-                    // no visible text (proactive suppressed the never-silent
-                    // floor), send ONE minimal combined line so a due batch is
-                    // never dropped in silence.
-                    if (!delivered) {
-                        const names = survivors.map(t => stripSystemTags(t.name)).join(', ');
-                        console.warn(`🔇→🗣 ${user.userId}: batch reminder produced no visible text — sending minimal reminder for: ${names}`);
-                        // The model never spoke, so the wait has to be stated here.
-                        const floors = survivors.flatMap(t => t.requiresAction ? nextPingFloor(t, remindedAt) ?? [] : []);
-                        const comeBack = floors.length
-                            ? `, вернусь к этому ${formatDateHuman(new Date(Math.min(...floors.map(f => f.getTime()))))}`
-                            : '';
-                        const sent = await safeSend(bot, user.userId, `напомню: ${names}${comeBack} 🐺`);
-                        if (sent) delivered = true;
-                    }
-
-                    // Deterministic backstop: settle what the model left behind, so
-                    // batching never strands a task and no ping lands too soon.
-                    for (const dt of survivors) {
-                        if (dt.requiresAction) await settleRemindedTask(user.userId, dt.id, remindedAt, delivered);
-                    }
-
-                    console.log(result);
-                } catch (error) {
-                    console.error('❌ Batch reminder failed:', {
-                        userId: user.userId,
-                        error: error instanceof Error ? error.message : String(error),
-                    });
-                    // Hard-failure recovery: reset all pre-marked ACTION tasks to
-                    // pending so a thrown turn doesn't strand them in
-                    // needs_replanning (out of the pending pool until the user
-                    // opens a chat).
-                    for (const dt of marked) {
-                        if (!dt.requiresAction) continue;
-                        try {
-                            await settleRemindedTask(user.userId, dt.id, new Date(), false);
-                        } catch { /* best effort */ }
-                    }
-                }
-            });
+            if (marked.length > 0) void enqueuePerUser(user.userId, () => deliverReminderBatch({
+                userId: user.userId, tasks: marked, bot, provider, model: OPEN_AI_MODEL, getCurrentInfo,
+            }));
         }
     }
     } catch (error) {
@@ -814,6 +716,7 @@ cron.schedule('* * * * *', async () => {
 
 // Retain operational events for 90 days and AI calls for 30 days.
 cron.schedule('0 3 * * *', () => pruneEvents(), { timezone: BOT_TZ });
+cron.schedule('*/10 * * * *', () => probeProvider(provider), { timezone: BOT_TZ });
 
 // Compact history once per hour
 cron.schedule('0 * * * *', async () => {
@@ -1372,6 +1275,12 @@ bot.on('message', (msg) => {
                     tasks: [], routines: [], memory: {}, messageHistory: [],
                 });
                 noteInbound(userId);
+                // During an outage keep the first real message too.
+                if (isProviderDown()) {
+                    await addMessageToHistory(userId, 'user', stripSystemTags(msg.text ?? msg.caption ?? `[User sent ${msg.photo ? 'a photo' : msg.sticker ? 'a sticker' : msg.voice ? 'a voice message' : 'media'}]`));
+                    void enqueuePerUser(userId, () => replyToUser(userId, '', {addUserToHistory: false}).then(() => {}));
+                    return;
+                }
                 // Fire greeting immediately on the AI-reply queue (bypasses burst).
                 void enqueuePerUser(userId, () => AIService.streamAIResponse({
                     userId,

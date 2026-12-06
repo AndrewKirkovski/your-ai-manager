@@ -1,13 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import vm from 'node:vm';
-import ts from 'typescript';
 import { DateTime } from 'luxon';
 import { CronExpressionParser } from 'cron-parser';
 import type TelegramBot from 'node-telegram-bot-api';
 import { blankUser, fakeBot } from './ai-fixture.ts';
 import { telegramBotOptions } from '../telegramBotOptions.ts';
+import { callback } from './index-fixture.ts';
 
 process.env.DB_PATH = ':memory:';
 delete process.env.OWNER_USER_ID;
@@ -64,21 +62,6 @@ test('chunked and plain text fallback failures use the same delivery policy', as
     }
 });
 
-const source = ts.createSourceFile('index.ts', await readFile(new URL('../index.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
-/** Execute the real registered callback without starting polling, dotenv, cron or the web server. */
-function callback(registration: string, event: string, globals: Record<string, unknown>) {
-    const matches: ts.Node[] = [];
-    function visit(node: ts.Node) {
-        if (ts.isCallExpression(node) && node.expression.getText(source) === registration
-            && ts.isStringLiteral(node.arguments[0]) && node.arguments[0].text === event) matches.push(node.arguments[1]);
-        ts.forEachChild(node, visit);
-    }
-    visit(source);
-    assert.equal(matches.length, 1);
-    const code = ts.transpileModule(`(${matches[0].getText(source)})`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-    return vm.runInNewContext(code, { console, ...globals });
-}
-
 test('message ingress clears reachability and unanswered pings before the slash command return', async () => {
     await user(130);
     await store.addUserTask(130, { id: 'inbound', name: 'task', requiresAction: true, status: 'pending', annoyance: 'low', pingAt: new Date(), postponeCount: 0, createdAt: new Date() });
@@ -99,8 +82,8 @@ test('message ingress clears reachability and unanswered pings before the slash 
 
 test('private my_chat_member kicked and member update reachability and group updates are ignored', async () => {
     await user(140);
-    const handler = callback('bot.on', 'my_chat_member', { handleMyChatMember, recordEvent: () => {} });
-    const update = (type: string, status: string) => ({ chat: { id: 140, type }, new_chat_member: { status } });
+    const handler = callback('bot.on', 'my_chat_member', { isAllowedUser: (id: number) => id === 140, handleMyChatMember, recordEvent: () => {} });
+    const update = (type: string, status: string) => ({ from: { id: 140 }, chat: { id: 140, type }, new_chat_member: { status } });
     handler(update('private', 'kicked'));
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(proactiveBlock(140), 'unreachable');
@@ -110,6 +93,30 @@ test('private my_chat_member kicked and member update reachability and group upd
     assert.equal(proactiveBlock(140), null);
     const params = (telegramBotOptions().polling as TelegramBot.PollingOptions).params!;
     assert.ok(JSON.parse(params.allowed_updates as unknown as string).includes('my_chat_member'));
+});
+
+test('my_chat_member checks the sender and unknown users create no rows, events or owner alerts', async () => {
+    await user(141); await user(142);
+    process.env.OWNER_USER_ID = '141';
+    const {bot, sent} = fakeBot();
+    initOwnerAlerts(bot);
+    const before = db.prepare('SELECT * FROM bot_events ORDER BY id').all();
+    const handler = callback('bot.on', 'my_chat_member', {
+        isAllowedUser: (id: number) => id === 143, handleMyChatMember, recordEvent: () => {},
+    });
+    const update = (sender: number, chat: number) => ({from: {id: sender}, chat: {id: chat, type: 'private'}, new_chat_member: {status: 'kicked'}});
+    try {
+        handler(update(142, 142)); // Known user, disallowed sender.
+        handler(update(142, 143)); // Allowed chat, disallowed sender.
+        handler(update(143, 143)); // Allowed sender with no user row.
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(proactiveBlock(142), null);
+        assert.equal(await store.getUser(143), undefined);
+        assert.equal(store.setUserUnreachable(144, 'blocked'), false);
+        assert.equal(await store.getUser(144), undefined);
+        assert.deepEqual(db.prepare('SELECT * FROM bot_events ORDER BY id').all(), before);
+        assert.deepEqual(sent, []);
+    } finally { delete process.env.OWNER_USER_ID; }
 });
 
 test('owner receives one plain text alert per transition and persistent key interval', async () => {
@@ -176,6 +183,7 @@ test('minute tick sends nothing to unreachable users and preserves their tasks a
     const { bot, sent } = fakeBot();
     const tick = callback('cron.schedule', '* * * * *', {
         routineTickRunning: false, proactiveBlock, getCurrentTime: () => DateTime.now(),
+        alertProviderDown: async () => {}, isProviderDown: () => false,
         getAllUsers: async () => [await store.getUser(170)], CronExpressionParser,
         textify: (s: string) => s, generateShortId: store.generateShortId, addUserTask: store.addUserTask,
         updateUserTask: store.updateUserTask, bot,

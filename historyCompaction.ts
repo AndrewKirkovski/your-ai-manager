@@ -1,10 +1,11 @@
-import {getAllUsers, getMessageHistoryWithIds, MessageHistory, compactMessages} from './userStore';
+import {getAllUsers, getMessageHistoryWithIds, MessageHistory, compactMessages, recordAITokens} from './userStore';
 import {formatDateAbsolute, neutralizeRelativeDates} from './dateUtils';
 import {HISTORY_COMPACTION_PROMPT} from './constants';
 import {ROUTE_EFFORT} from './aiProvider';
 import type {AIProvider} from './aiProvider';
 import {stripSystemTags} from './telegramFormat';
 import {recordEvent} from './eventLog';
+import {isProviderDown} from './providerHealth';
 
 /** A run of consecutive assistant messages with their DB IDs */
 type CompactableRun = {
@@ -74,6 +75,7 @@ function buildDateRange(run: CompactableRun): string {
  * Summarize a run of messages using AI
  */
 async function summarizeRun(
+    userId: number,
     run: CompactableRun,
     dateRange: string,
     provider: AIProvider,
@@ -90,6 +92,12 @@ async function summarizeRun(
     // Thinking counts toward maxTokens and can't be turned off on current models.
     const summary = await provider.completeChat({
         model,
+        userId,
+        purpose: 'compaction',
+        onUsage: usage => {
+            void recordAITokens(userId, usage.input_tokens, usage.output_tokens, 'compaction', model, usage.cache_read_tokens, usage.cache_creation_tokens)
+                .catch(error => console.warn('[compaction] token accounting failed:', error));
+        },
         maxTokens: 4000,
         effort: ROUTE_EFFORT.compaction,
         messages: [{ role: 'user', content: prompt }],
@@ -112,6 +120,7 @@ export async function runHistoryCompaction(provider: AIProvider, model: string):
     let totalCompactions = 0;
     let failed = 0, skipped = 0;
     try {
+        if (isProviderDown()) { skipped++; return 0; }
         const users = await getAllUsers();
 
         console.log(`🗜️ History compaction started for ${users.length} user(s)`);
@@ -131,11 +140,12 @@ export async function runHistoryCompaction(provider: AIProvider, model: string):
             console.log(`🗜️ User ${userData.userId}: found ${runs.length} compactable run(s)`);
 
             for (const run of runs) {
+                if (isProviderDown()) { skipped++; return totalCompactions; }
                 if (totalCompactions >= MAX_COMPACTIONS_PER_RUN) break;
 
                 try {
                     const dateRange = buildDateRange(run);
-                    const summary = await summarizeRun(run, dateRange, provider, model);
+                    const summary = await summarizeRun(userData.userId, run, dateRange, provider, model);
 
                     const compactedContent = `<system>Compacted summary of ${run.messages.length} bot messages from ${dateRange}</system>\n${summary}`;
 

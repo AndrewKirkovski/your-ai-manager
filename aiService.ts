@@ -5,6 +5,11 @@ import {formatDateHuman, formatNowForPrompt} from "./dateUtils";
 import {safeSend, safeEdit, stripSystemTags, stripInternalMarkers, exceedsTelegramLimit, mdToTelegramHtml} from './telegramFormat';
 import {DEFAULT_EFFORT, FORCED_ANSWER_EFFORT, ROUTE_EFFORT} from './aiProvider';
 import type {AIProvider, AssistantBlock, ProviderMessage, ToolCallInfo, ToolDefinition} from './aiProvider';
+import {classifyProviderError, isAbortLikeError} from './providerErrors';
+import type {ProviderErrorKind} from './providerErrors';
+import {isProviderDown, providerDownKind, PROVIDER_DOWN_REPLY} from './providerHealth';
+import {recordEvent} from './eventLog';
+export {classifyProviderError} from './providerErrors';
 
 export interface AIStreamOptions {
     userId: number;
@@ -103,6 +108,7 @@ export interface AIStreamOptions {
 export interface AIStreamResult {
     message: string;
     rawResponse: string;
+    providerError?: ProviderErrorKind;
     toolCalls?: ToolCallInfo[];
     /**
      * The burst-coalescer soft-cancelled this reply. Deliberate silence: the
@@ -279,73 +285,13 @@ const MAX_STREAM_ATTEMPTS = 3;
  * balance is fixed by one specific human action, so saying "проблема с
  * доступом" just makes the user guess at something we already know. */
 const AI_ERROR_TRANSIENT = 'Связь с ИИ сейчас нестабильна 🐺 Подожди минутку и повтори, пожалуйста.';
-const AI_ERROR_CREDITS = 'У меня кончились токены 🐺 Пополни баланс Anthropic — до этого я отвечать не смогу.';
-const AI_ERROR_AUTH = 'У меня сейчас проблема с доступом к ИИ 🐺 Это сбой на моей стороне — уже вижу его.';
 const AI_ERROR_INTERNAL = 'Что-то заглючило у меня в голове 🐺 Попробуй переспросить.';
-
-type ProviderErrorKind = 'transient' | 'credits' | 'auth' | 'malformed' | 'unknown';
 
 /** Short message for logging, without dragging a whole stack into one line. */
 function errMsg(err: unknown): string {
     return err instanceof Error ? err.message : String(err);
 }
 
-/** An intentional cancel (burst-coalescer soft-abort, SIGTERM) — must never be
- * retried or reclassified as a provider failure. Matches by name/constructor
- * and message because the SDKs' abort errors don't set a consistent `.name`. */
-function isAbortLikeError(err: unknown): boolean {
-    if (!(err instanceof Error)) return false;
-    return err.name === 'AbortError'
-        || err.constructor?.name === 'APIUserAbortError'
-        || /aborted|cancel/i.test(err.message);
-}
-
-/** Classify a provider failure so we know whether to retry it and, if it
- * survives all retries, which friendly line to show.
- *  - transient: retry it (429 / 5xx / 529 overloaded / dropped connection)
- *  - credits:   balance exhausted — no retry, and we name it outright because
- *               exactly one action fixes it (top up)
- *  - auth:      unrecoverable, tell the user it's on our side (bad/absent key,
- *               revoked access) — no retry, it won't change
- *  - malformed: we built a bad request (400/404/422) — a bug to fix, not retry
- *  - unknown:   anything unrecognised — treat conservatively (no retry) */
-export function classifyProviderError(err: unknown): ProviderErrorKind {
-    const anyErr = err as { status?: number; code?: string; name?: string; constructor?: { name?: string } };
-    const status = typeof anyErr?.status === 'number' ? anyErr.status : undefined;
-    const code = typeof anyErr?.code === 'string' ? anyErr.code : undefined;
-    const ctor = anyErr?.constructor?.name ?? anyErr?.name;
-    const msg = errMsg(err).toLowerCase();
-
-    // Out of money. Checked BEFORE the generic auth branch because Anthropic
-    // returns it as a 400 with an ordinary invalid_request_error — status alone
-    // is indistinguishable from a malformed request, so match the message.
-    // `insufficient_quota` is the OpenAI-compat shape of the same thing.
-    if (/credit balance|insufficient[\s_-]?(credit|quota|funds)|billing/.test(msg)
-        || code === 'insufficient_quota') {
-        return 'credits';
-    }
-
-    // Auth: fixed by a human, never by retrying.
-    if (status === 401 || status === 403
-        || /invalid[\s_-]?api[\s_-]?key|authentication|x-api-key|permission denied/.test(msg)) {
-        return 'auth';
-    }
-
-    // Transient: worth another attempt.
-    if (status === 408 || status === 409 || status === 429
-        || (status !== undefined && status >= 500)
-        || /overloaded|rate.?limit|too many requests|service unavailable|internal server error|timeout|timed out|econnreset|etimedout|econnrefused|eai_again|enotfound|socket hang up|fetch failed|network|terminated|connection error/.test(msg)
-        || ctor === 'APIConnectionError' || ctor === 'APIConnectionTimeoutError'
-        || (code !== undefined && ['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE'].includes(code))) {
-        return 'transient';
-    }
-
-    // A request the model/API rejected as malformed — our bug to prevent, not
-    // to retry (retrying re-sends the same bad request).
-    if (status === 400 || status === 404 || status === 422) return 'malformed';
-
-    return 'unknown';
-}
 
 /** Backoff before the next attempt: exponential + jitter, but never below a
  * provider-supplied Retry-After. Capped so a chat reply can't stall for long. */
@@ -410,6 +356,17 @@ export class AIService {
      *      a fallback line, so the user is never left with silence.
      */
     static async streamAIResponse(options: AIStreamOptions): Promise<AIStreamResult> {
+        if (options.signal?.aborted) return {message: '', rawResponse: '', emptyReason: 'aborted'};
+        if (isProviderDown()) {
+            if (options.proactive) return {message: '', rawResponse: '', providerError: providerDownKind()};
+            if (options.shouldUpdateTelegram === false) throw new Error('AI provider is down');
+            if ((options.addUserToHistory ?? true) && options.userMessage) {
+                await addMessageToHistory(options.userId, 'user', stripSystemTags(options.userMessage));
+            }
+            const sent = await safeSend(options.bot, options.userId, PROVIDER_DOWN_REPLY);
+            if (sent) options.onTextDelivered?.();
+            return {message: PROVIDER_DOWN_REPLY, rawResponse: PROVIDER_DOWN_REPLY};
+        }
         const withDefaults = (opts: AIStreamOptions): AIStreamOptions => ({
             ...opts,
             // Tools are always enabled by default (unless recursion limit reached)
@@ -473,6 +430,7 @@ export class AIService {
             const grantActive = (await getActiveTokenGrant(options.userId)) !== null;
             if (!result.usedTools && !sawText && grantActive) {
                 console.warn(`🔇→🗣 ${options.userId}: granted budget still produced no text — retrying with as little thinking as the model allows`);
+                recordEvent('ai_forced_retry', 'warn', {userId: options.userId, data: {purpose: options.purpose ?? 'reply', model: options.model}});
                 const forced = await this.streamAIResponseInternal({
                     ...observed,
                     disableThinking: true,
@@ -514,10 +472,12 @@ export class AIService {
                 // "Потерял мысль, повтори" would be wrong (it remembered); a light
                 // ack is the honest floor here.
                 console.warn(`🔇→🗣 ${options.userId}: tool-only turn with no text — sending ack`);
+                recordEvent('ai_fallback', 'warn', {userId: options.userId, data: {reason: 'tool_only'}});
                 await safeSend(options.bot, options.userId, TOOL_ONLY_ACK);
                 return { ...result, message: TOOL_ONLY_ACK, rawResponse: TOOL_ONLY_ACK };
             }
             console.error(`🚨 ${options.userId}: turn delivered nothing to the user — sending fallback`);
+            recordEvent('ai_fallback', 'warn', {userId: options.userId, data: {reason: 'no_output'}});
             await safeSend(options.bot, options.userId, NO_OUTPUT_FALLBACK);
             return { ...result, message: NO_OUTPUT_FALLBACK, rawResponse: NO_OUTPUT_FALLBACK };
         }
@@ -553,6 +513,7 @@ export class AIService {
      */
     private static async askForMoreTokens(options: AIStreamOptions, hadPartial: boolean): Promise<void> {
         console.warn(`🙋 ${options.userId}: couldn't finish within budget — asking permission to use more`);
+        recordEvent('ai_budget_ask', 'info', {userId: options.userId, data: {hadPartial}});
         await setTokenConsentPending(options.userId)
             .catch(err => console.warn('[budget] setTokenConsentPending failed:', err instanceof Error ? err.message : err));
         await safeSend(options.bot, options.userId, hadPartial ? ASK_MORE_AFTER_PARTIAL : ASK_MORE_AFTER_NOTHING);
@@ -754,6 +715,9 @@ export class AIService {
             // the life of the process, each tick firing another safeEdit call.
             try {
                 for (let attempt = 1; ; attempt++) {
+                    const started = Date.now();
+                    let finished: number | undefined;
+                    let callStopReason = 'error';
                     try {
                         // Fresh generator per attempt — options.signal is forwarded
                         // so the burst-coalescer can abort an in-flight reply that
@@ -781,10 +745,12 @@ export class AIService {
 
                                 case 'stop_reason':
                                     stopReason = chunk.reason;
+                                    callStopReason = chunk.reason;
                                     refusalCategory = chunk.category;
                                     break;
 
                                 case 'fallback':
+                                    recordEvent('ai_fallback', 'warn', {userId, data: {purpose: options.purpose ?? 'reply', model, reason: 'provider_fallback'}});
                                     // Calls from the declined model were never run.
                                     toolCalls.length = 0;
                                     break;
@@ -830,13 +796,20 @@ export class AIService {
                                     break;
                             }
                         }
+                        if (options.signal?.aborted) callStopReason = 'aborted';
+                        else if (callStopReason === 'error') callStopReason = 'completed';
                         break; // stream consumed cleanly — leave the retry loop
                     } catch (streamErr) {
+                        finished = Date.now();
                         // A deliberate cancel is not a provider failure: hand it
                         // straight to the outer catch's abort branch.
-                        if (options.signal?.aborted || isAbortLikeError(streamErr)) throw streamErr;
+                        if (options.signal?.aborted || isAbortLikeError(streamErr)) {
+                            callStopReason = 'aborted';
+                            throw streamErr;
+                        }
 
                         const kind = classifyProviderError(streamErr);
+                        recordEvent('ai_error', 'error', {userId, data: {purpose: options.purpose ?? 'reply', model, kind, attempt}});
                         const canRetry = kind === 'transient'
                             && messageId === undefined      // nothing shown to the user yet
                             && attempt < MAX_STREAM_ATTEMPTS;
@@ -855,8 +828,14 @@ export class AIService {
                         usageCacheWriteTokens = 0;
 
                         const delay = retryDelayMs(attempt, streamErr);
+                        recordEvent('ai_retry', 'warn', {userId, data: {purpose: options.purpose ?? 'reply', model, attempt, delayMs: delay}});
                         console.warn(`⟳ [${userId}] provider ${kind} error (attempt ${attempt}/${MAX_STREAM_ATTEMPTS}) — retrying in ${delay}ms: ${errMsg(streamErr)}`);
                         await sleepWithAbort(delay, options.signal);
+                    } finally {
+                        recordEvent('ai_call', 'info', {userId, data: {
+                            purpose: options.purpose ?? 'reply', model,
+                            durationMs: (finished ?? Date.now()) - started, stopReason: callStopReason,
+                        }});
                     }
                 }
             } finally {
@@ -924,6 +903,7 @@ export class AIService {
             // and tool calls before it must not run.
             const refused = stopReason === 'refusal';
             if (refused) {
+                recordEvent('ai_refusal', 'warn', {userId, data: {purpose: options.purpose ?? 'reply', model, category: refusalCategory ?? null}});
                 console.warn(`🚫 ${userId}: the model declined this turn`, { category: refusalCategory ?? 'none' });
                 toolCalls.length = 0;
                 historyResponseAccumulated = '';
@@ -1153,6 +1133,7 @@ export class AIService {
                 // row depth 0 writes keeps tool records from every depth.
                 rawResponse: historyResponseAccumulated,
                 ...(recursiveResult?.emptyReason ? { emptyReason: recursiveResult.emptyReason } : {}),
+                ...(recursiveResult?.providerError ? {providerError: recursiveResult.providerError} : {}),
                 toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
                 ...(ranOutOfTokens ? { ranOutOfTokens: true } : {}),
                 ...(usedTools ? { usedTools: true } : {}),
@@ -1218,7 +1199,7 @@ export class AIService {
             // pending / needs_replanning and the next tick retries — the user
             // just doesn't get a spurious error out of nowhere.
             if (options.proactive) {
-                return { message: '', rawResponse: '' };
+                return { message: '', rawResponse: '', providerError: kind };
             }
 
             // 'transient' here means the retry loop already exhausted its
@@ -1228,10 +1209,10 @@ export class AIService {
             // outright; 'auth' is the vaguer key/access case. 'malformed'/
             // 'unknown' are our own bugs: show a neutral line, and the loud log
             // above is what actually gets acted on.
-            const userText = kind === 'credits' ? AI_ERROR_CREDITS
-                : kind === 'auth' ? AI_ERROR_AUTH
+            const userText = kind === 'credits' || kind === 'auth' ? PROVIDER_DOWN_REPLY
                 : kind === 'transient' ? AI_ERROR_TRANSIENT
                 : AI_ERROR_INTERNAL;
+            recordEvent('ai_fallback', 'warn', {userId, data: {purpose: options.purpose ?? 'reply', model, reason: 'provider_error', kind}});
             await safeSend(bot, userId, userText);
             // Signal confirmed delivery UP the recursion. A tool-first turn
             // whose depth-0 text is empty returns that empty string as its

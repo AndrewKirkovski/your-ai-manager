@@ -54,6 +54,7 @@ test('a reply that fails on credits tells the user once and is not retried', asy
     });
 
     assert.equal(calls, 1);
-    assert.deepEqual(sent, ['У меня кончились токены 🐺 Пополни баланс Anthropic — до этого я отвечать не смогу.']);
+    const { PROVIDER_DOWN_REPLY } = await import('../providerHealth.ts');
+    assert.deepEqual(sent, [PROVIDER_DOWN_REPLY]);
     assert.equal(result.message, sent[0]);
 });

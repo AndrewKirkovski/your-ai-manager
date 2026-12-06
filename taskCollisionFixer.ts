@@ -9,6 +9,7 @@ import { getSystemPrompt, COLLISION_FIX_PROMPT } from './constants';
 import { getCurrentTime, formatDateHuman } from './dateUtils';
 import { stripSystemTags } from './telegramFormat';
 import { recordEvent } from './eventLog';
+import { isProviderDown } from './providerHealth';
 
 // Mirrors index.ts — single bot-wide timezone.
 const BOT_TZ = process.env.TZ || 'Europe/Warsaw';
@@ -170,6 +171,10 @@ let fixerRunning = false;
  * nothing sent to Telegram) that spreads them apart via
  * RescheduleTaskPing/UpdateRoutine. */
 export async function runCollisionFixer(deps: CollisionFixerDeps): Promise<void> {
+    if (isProviderDown()) {
+        recordEvent('task_collision_fixer', 'info', {data: {outcome: 'skipped', reason: 'provider_down'}});
+        return;
+    }
     if (fixerRunning) {
         recordEvent('task_collision_fixer', 'info', { data: { outcome: 'skipped', done: 0, skipped: 1, failed: 0, reason: 'overlap' } });
         console.warn('🧭 [collision-fix] previous run still in progress, skipping this cycle');
@@ -231,6 +236,7 @@ async function runCollisionFixerCycle(deps: CollisionFixerDeps, counts: { done: 
             // Awaited: bounds the cycle to one silent AI call at a time and
             // serializes with any in-flight chat reply for this user.
             await deps.enqueue(user.userId, async () => {
+                if (isProviderDown()) { counts.skipped++; return; }
                 // Re-validate against fresh DB state: the queue may have delayed
                 // us behind a long chat reply, during which cluster tasks can
                 // fire (minute tick marks them completed/needs_replanning) or be
