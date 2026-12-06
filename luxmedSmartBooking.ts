@@ -45,7 +45,6 @@ export function reservationBaselineFacts(events: LuxmedEvent[], candidateStart?:
 }
 type Dependencies = typeof smartDependencies;
 export function smartConfigurationIssue(): string | null {
-    if (!process.env.OPENROUTER_API_KEY) return 'OPENROUTER_API_KEY is not configured.';
     if (!process.env.GOOGLE_MAPS_API_KEY) return 'GOOGLE_MAPS_API_KEY is not configured.';
     if (process.env.GOOGLE_ROUTES_CACHE_PERMITTED !== 'true') return 'Confirm Google route caching permission before enabling stored travel profiles.';
     if (process.env.GOOGLE_GEOCODING_CACHE_PERMITTED !== 'true') return 'Confirm Google geocoding storage permission before enabling saved locations.';

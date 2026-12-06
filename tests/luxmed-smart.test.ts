@@ -19,6 +19,7 @@ const { SmartBookingCoordinator, smartDependencies, slotFromTerm, matchesMonitor
 const { saveUserAddress, saveLuxmedAccount, createLuxmedMonitoring } = await import('../userStore.ts');
 const { LuxmedBookSlot, parseMonitorIds, parseMonitorBoolean } = await import('../tools.luxmed.ts');
 const globalDb = (await import('../database.ts')).default;
+assert.equal(globalDb.name, ':memory:', 'LuxMed tests must use an in-memory database');
 const now = zonedTime('2026-10-05T07:00:00');
 const at = (value: string) => zonedTime(`2026-10-06T${value}:00`);
 // The fixtures are pinned to these dates, but route freshness and booking
@@ -391,16 +392,38 @@ test('SaveAddress rejects model-provided coordinates even alongside plausible ad
     store.draft(101, { ...policy, originLocationId: 'address:home' });
     assert.throws(() => store.confirmation(101), /Verify the street address/);
 });
-test('policy confirmation is revision-bound; new messages invalidate old confirmation buttons', () => {
+test('policy confirmation survives messages but remains revision-bound', () => {
     const store = memoryStore(); for (const p of places.values()) {
         const saved = store.place(1, p.id, p.address, p.lat, p.lng);
         if (!p.id.startsWith('clinic:')) store.verifyLocation(1, p.id, saved.revision);
     }
     store.draft(1, policy); const a = store.confirmation(1); const first = store.hold(1)!;
+    const held = store.policy(1)!;
+    const confirmationRow = () => store.db.prepare('SELECT confirmation_token,confirmation_expires FROM luxmed_availability WHERE user_id=1').get();
+    const confirmation = confirmationRow();
     assert.equal(store.confirm(1, a.token, a.revision), false);
+    assert.deepEqual(store.policy(1), held);
+    assert.deepEqual(confirmationRow(), confirmation);
     const second = store.hold(1)!; assert.equal(store.release(1, first), false); assert.equal(store.release(1, second), true);
+    assert.equal(store.confirm(1, a.token, a.revision), true);
     const b = store.confirmation(1); store.draft(1, { ...policy, softPreferences: ['Afternoon'] }); assert.equal(store.confirm(1, b.token, b.revision), false);
     store.db.close();
+});
+test('confirmation is valid just before 24 hours and expires at 24 hours', () => {
+    const store = memoryStore(), clock = Date.now;
+    const saved = store.place(1, home.id, home.address, home.lat, home.lng);
+    store.verifyLocation(1, home.id, saved.revision); store.draft(1, policy);
+    const started = clock();
+    try {
+        Date.now = () => started;
+        const first = store.confirmation(1);
+        Date.now = () => started + 24 * 3600000 - 1;
+        assert.equal(store.confirm(1, first.token, first.revision), true);
+        Date.now = () => started;
+        const second = store.confirmation(1);
+        Date.now = () => started + 24 * 3600000;
+        assert.equal(store.confirm(1, second.token, second.revision), false);
+    } finally { Date.now = clock; store.db.close(); }
 });
 test('reminder rescheduling cannot modify an explicitly linked commitment', () => {
     const store = memoryStore(); store.db.prepare("INSERT INTO tasks(id,user_id,name,ping_at,status,created_at) VALUES ('call',1,'Call','2026-10-06T09:00:00','pending','2026-10-01')").run();
@@ -569,7 +592,7 @@ test('provider identities need one authoritative service, city and selected doct
     assert.equal(selectedDoctorNames([{ id: 3, name: 'Dr Test' }], [3])?.get(3), 'Dr Test');
     assert.equal(selectedDoctorNames([{ id: 3, name: 'Dr Test' }], [4]), null);
 });
-test('explicit clinic preview requires and displays verified identity even with no current slots', async () => {
+test('explicit clinic preview requires verified identity and replaces confirmation buttons despite cleanup errors', async t => {
     const { initSmartBookingTools, LuxmedPreviewAvailability } = await import('../tools.luxmedSmart.ts');
     const { smartBooking } = await import('../luxmedSmartBooking.ts');
     const { availabilityTurn } = await import('../luxmedConversation.ts');
@@ -585,13 +608,26 @@ test('explicit clinic preview requires and displays verified identity even with 
         englishOnly: false, dateFrom: `${future}T00:00:00`, dateTo: `${future}T23:59:59`, timeFrom: '08:00',
         timeTo: '20:00', autobook: true, rebookIfExists: false });
     store.enroll(monitor.id, userId);
-    const sent: string[] = [];
+    const sent: string[] = [], removed: number[] = [];
+    const buttons: number[] = [];
+    let cleanupError: string | null = null;
     let callback: (query: any) => void = () => { }, finish: () => void = () => { };
     const answered = new Promise<void>(resolve => { finish = resolve; });
     const alerts: string[] = [];
     initSmartBookingTools({ on: (_event: string, handler: (query: any) => void) => { callback = handler; },
         answerCallbackQuery: async (_id: string, options: { text: string }) => { alerts.push(options.text); finish(); },
-        sendMessage: async (_id: number, message: string) => { sent.push(message); return {} as any; } } as any);
+        editMessageReplyMarkup: async (markup: any, options: any) => {
+            assert.deepEqual(markup, { inline_keyboard: [] }); removed.push(options.message_id);
+            if (cleanupError) throw new Error(cleanupError);
+        },
+        sendMessage: async (_id: number, message: string, options: any) => {
+            sent.push(message);
+            if (options?.reply_markup) {
+                assert.equal(store.confirmationMessage(userId), null);
+                buttons.push(sent.length);
+            }
+            return { message_id: sent.length };
+        } } as any);
     const oldReady = smartBooking.readiness, oldFetch = globalThis.fetch;
     smartBooking.readiness = async () => null;
     let enrollmentPosts = 0;
@@ -612,6 +648,30 @@ test('explicit clinic preview requires and displays verified identity even with 
         assert.match(sent.join('\n'), /<b>что ищу:<\/b> Visit, Warszawa, только клиника: Clinic - Testowa 2/);
         assert.match(sent.join('\n'), /• Clinic - Testowa 2 — Testowa 2, Warszawa/);
         assert.doesNotMatch(sent.join('\n'), /старые автозаписи/);
+        const firstButton = store.confirmationMessage(userId)!;
+        assert.equal(firstButton, sent.length);
+        assert.equal((await preview() as any).success, true);
+        assert.deepEqual(removed, [firstButton]);
+        assert.equal(store.confirmationMessage(userId), sent.length);
+        for (const error of ['message is not modified', 'message to edit not found', "message can't be edited", 'fixture transport error']) {
+            cleanupError = error;
+            await t.test(`two previews replace the button after ${error}`, async () => {
+                const warnings = () => (globalDb.prepare("SELECT COUNT(*) AS n FROM bot_events WHERE type='luxmed_button_cleanup_failed' AND level='warn' AND user_id=?")
+                    .get(userId) as {n: number}).n;
+                const before = warnings(), buttonCount = buttons.length;
+                for (let i = 0; i < 2; i++) {
+                    const previous = store.confirmationMessage(userId)!;
+                    assert.equal((await preview() as any).success, true);
+                    assert.equal(removed.at(-1), previous);
+                    assert.notEqual(store.confirmationMessage(userId), previous);
+                    assert.equal(store.confirmationMessage(userId), buttons.at(-1));
+                    assert.equal(store.confirmationMessage(userId), sent.length);
+                }
+                assert.equal(buttons.length, buttonCount + 2);
+                assert.equal(warnings(), before + (error === 'fixture transport error' ? 2 : 0));
+            });
+        }
+        cleanupError = null;
         const confirmation = globalDb.prepare('SELECT confirmation_token AS token,revision FROM luxmed_availability WHERE user_id=?')
             .get(userId) as { token: string; revision: number };
         const staged = store.sidecarMonitorPreview(userId, monitor.id, monitor.accountId, confirmation);
@@ -1520,54 +1580,118 @@ test('Jev receives no free-form medical or schedule prose', async () => {
     const { jevPreferenceCodes } = await import('../luxmedJev.ts');
     assert.deepEqual(jevPreferenceCodes(['Prefer afternoon', 'I have a medical diagnosis and treatment on Tuesday']), ['afternoon']);
     assert.deepEqual(jevPreferenceCodes(['Prefer a short journey']), ['short_journey']);
+    assert.deepEqual(jevPreferenceCodes(['Лучше утром', 'предпочитаю после обеда', 'вечером', 'короткая дорога', 'больше времени между делами']),
+        ['morning', 'afternoon', 'evening', 'short_journey', 'more_buffer']);
+});
+test('booking works without OpenRouter and records rules-only mode once per process', async () => {
+    const keys = ['OPENROUTER_API_KEY', 'GOOGLE_MAPS_API_KEY', 'GOOGLE_ROUTES_CACHE_PERMITTED', 'GOOGLE_GEOCODING_CACHE_PERMITTED'] as const;
+    const previous = keys.map(key => process.env[key]), f = coordinatorFixture();
+    try {
+        delete process.env.OPENROUTER_API_KEY;
+        process.env.GOOGLE_MAPS_API_KEY = 'fixture';
+        process.env.GOOGLE_ROUTES_CACHE_PERMITTED = 'true';
+        process.env.GOOGLE_GEOCODING_CACHE_PERMITTED = 'true';
+        assert.equal(smartConfigurationIssue(), null);
+        const coordinator = new SmartBookingCoordinator(f.store, f.api);
+        coordinator.cache = f.coordinator.cache.bind(f.coordinator);
+        assert.equal((await coordinator.process(f.config, [f.term])).state, 'booked');
+        assert.equal(f.books(), 1);
+        const a = (await evaluateSlot(slot(), policy, places, [], async q => estimate(q), now))!;
+        const b = { ...a, slot: { ...a.slot, id: 'later', start: a.slot.start + 3600000 } };
+        const russian = await rankWithJev([a, b], ['предпочитаю после обеда'], 1, { fetch: async () => { throw new Error('No AI request expected'); } });
+        const english = await rankWithJev([a, b], ['Prefer afternoon'], 1);
+        assert.equal(russian?.source, 'rules');
+        assert.equal(russian?.candidate.slot.id, english?.candidate.slot.id);
+        assert.equal((globalDb.prepare("SELECT COUNT(*) AS n FROM bot_events WHERE type='luxmed_jev_rules_only'").get() as { n: number }).n, 1);
+    } finally {
+        keys.forEach((key, index) => { if (previous[index] === undefined) delete process.env[key]; else process.env[key] = previous[index]; });
+        f.store.db.close();
+    }
 });
 test('unknown attempts and policy survive repeated schema application', () => {
     const store = memoryStore(); store.draft(1, policy); const a = store.begin(1, 1, null, 1, 'fingerprint', { fixture: true }); store.outcome(a.id, 'unknown');
     store.db.exec(SCHEMA_SQL); applyColumnMigrations(store.db); store.db.exec(INDEXES_SQL);
     assert.equal(store.pending(1)[0].state, 'unknown'); assert.equal(store.policy(1)?.revision, 1); store.db.close();
 });
-test('only the current user-facing conversation can release a message hold', async () => {
-    const { LuxmedAvailabilityReviewed } = await import('../tools.luxmedSmart.ts');
-    const { availabilityTurn } = await import('../luxmedConversation.ts');
-    const store = new SmartBookingStore(globalDb); const token = store.hold(10)!;
-    assert.equal((await LuxmedAvailabilityReviewed.execute({ userId: 10, hold_token: token })).success, false);
-    assert.equal((await availabilityTurn.run({ userId: 10, holdToken: token }, () => LuxmedAvailabilityReviewed.execute({ userId: 10, hold_token: token }))).success, true);
+test('L3 migrations preserve existing holds and confirmations and are idempotent', () => {
+    const store = memoryStore(); store.draft(1, policy);
+    store.hold(1);
+    store.db.prepare("UPDATE luxmed_availability SET confirmation_token='old-confirmation',confirmation_expires=?,updated_at=? WHERE user_id=1")
+        .run(Date.now() + 86400000, Date.now() - 1800000);
+    store.db.exec('ALTER TABLE luxmed_availability DROP COLUMN hold_at; ALTER TABLE luxmed_availability DROP COLUMN confirmation_message_id; ALTER TABLE luxmed_notification_outbox DROP COLUMN reply_markup');
+    applyColumnMigrations(store.db); applyColumnMigrations(store.db);
+    assert.ok(store.policy(1)!.holdAt! <= Date.now() - 1800000);
+    assert.equal((store.db.prepare('SELECT confirmation_token FROM luxmed_availability WHERE user_id=1').get() as { confirmation_token: string }).confirmation_token, 'old-confirmation');
+    assert.equal(store.confirmationMessage(1), null); store.db.close();
 });
-test('releasing the hold keeps the same turn current until a newer message arrives', async () => {
-    const { LuxmedAvailabilityReviewed } = await import('../tools.luxmedSmart.ts');
-    const { availabilityTurn, requireCurrentAvailabilityTurn } = await import('../luxmedConversation.ts');
-    const store = new SmartBookingStore(globalDb); const token = store.hold(10)!;
-    await availabilityTurn.run({ userId: 10, holdToken: token }, async () => {
-        assert.equal((await LuxmedAvailabilityReviewed.execute({ userId: 10, hold_token: token })).success, true);
+function conversationStore() {
+    const store = new SmartBookingStore(globalDb);
+    globalDb.prepare('INSERT OR IGNORE INTO users(user_id) VALUES (10)').run();
+    if (!store.policy(10)) store.draft(10, policy);
+    return store;
+}
+test('a finished reply releases its captured hold and records release by code', async () => {
+    const { availabilityReplyTurn, requireCurrentAvailabilityTurn } = await import('../luxmedConversation.ts');
+    const store = conversationStore(), token = store.hold(10)!;
+    await availabilityReplyTurn(10, token, async () => {
         requireCurrentAvailabilityTurn(10);
-        store.hold(10);
-        assert.throws(() => requireCurrentAvailabilityTurn(10), /newer user message/);
-    });
-    store.release(10, store.policy(10)!.holdToken!);
-});
-test('a repeated release in one turn succeeds and leaves a newer hold in place', async () => {
-    const { LuxmedAvailabilityReviewed } = await import('../tools.luxmedSmart.ts');
-    const { availabilityTurn } = await import('../luxmedConversation.ts');
-    const store = new SmartBookingStore(globalDb); const token = store.hold(10)!;
-    await availabilityTurn.run({ userId: 10, holdToken: token }, async () => {
-        assert.equal((await LuxmedAvailabilityReviewed.execute({ userId: 10, hold_token: token })).success, true);
-        const newer = store.hold(10)!;
-        assert.equal((await LuxmedAvailabilityReviewed.execute({ userId: 10, hold_token: token })).success, true);
-        assert.equal(store.policy(10)!.holdToken, newer);
-        assert.equal((await LuxmedAvailabilityReviewed.execute({ userId: 10, hold_token: newer })).success, false);
-    });
-    store.release(10, store.policy(10)!.holdToken!);
-});
-test('a release with no token never reports success', async () => {
-    const { LuxmedAvailabilityReviewed } = await import('../tools.luxmedSmart.ts');
-    const { availabilityTurn } = await import('../luxmedConversation.ts');
-    const store = new SmartBookingStore(globalDb); const token = store.hold(10)!;
-    await availabilityTurn.run({ userId: 10, holdToken: token }, async () => {
-        const noToken = { userId: 10 } as unknown as { userId: number; hold_token: string };
-        assert.equal((await LuxmedAvailabilityReviewed.execute(noToken)).success, false);
         assert.equal(store.policy(10)!.holdToken, token);
+        return { message: 'готово', rawResponse: 'готово' };
     });
-    store.release(10, token);
+    assert.equal(store.policy(10)!.holdToken, null);
+    const event = globalDb.prepare("SELECT data FROM bot_events WHERE type='luxmed_hold_released' AND user_id=10 ORDER BY id DESC LIMIT 1").get() as { data: string };
+    assert.deepEqual(JSON.parse(event.data), { by: 'code' });
+});
+test('a finished reply cannot release a newer message hold', async () => {
+    const { availabilityReplyTurn, requireCurrentAvailabilityTurn } = await import('../luxmedConversation.ts');
+    const store = conversationStore(), token = store.hold(10)!;
+    let newer: string | null = null;
+    await availabilityReplyTurn(10, token, async () => {
+        await Promise.resolve();
+        newer = store.hold(10)!;
+        assert.throws(() => requireCurrentAvailabilityTurn(10), /newer user message/);
+        return { message: 'готово', rawResponse: 'готово' };
+    });
+    assert.equal(store.policy(10)!.holdToken, newer);
+    store.release(10, newer!);
+});
+test('provider errors, aborted replies, thrown errors and provider downtime keep the hold', async () => {
+    const { availabilityReplyTurn } = await import('../luxmedConversation.ts');
+    const { setBotState } = await import('../userStore.ts');
+    const store = conversationStore();
+    for (const result of [{ providerError: 'auth' as const }, { emptyReason: 'aborted' as const }]) {
+        const token = store.hold(10)!;
+        await availabilityReplyTurn(10, token, async () => ({ message: '', rawResponse: '', ...result }));
+        assert.equal(store.policy(10)!.holdToken, token);
+    }
+    const token = store.hold(10)!;
+    await assert.rejects(availabilityReplyTurn(10, token, async () => { throw new Error('fixture'); }), /fixture/);
+    assert.equal(store.policy(10)!.holdToken, token);
+    setBotState('provider_health', JSON.stringify({ since: Date.now(), kind: 'credits' }));
+    try {
+        await availabilityReplyTurn(10, token, async () => ({ message: 'готово', rawResponse: 'готово' }));
+        assert.equal(store.policy(10)!.holdToken, token);
+    } finally { setBotState('provider_health', 'null'); store.release(10, token); }
+});
+test('only the current conversation can keep a hold with a nonempty reason', async () => {
+    const { LuxmedKeepAvailabilityHold } = await import('../tools.luxmedSmart.ts');
+    const { availabilityReplyTurn, availabilityTurn } = await import('../luxmedConversation.ts');
+    const store = conversationStore(), token = store.hold(10)!;
+    const args = { userId: 10, reason: 'неясно, какие дни меняются' };
+    assert.equal((await LuxmedKeepAvailabilityHold.execute(args)).success, false);
+    await availabilityReplyTurn(10, token, async () => {
+        assert.equal((await LuxmedKeepAvailabilityHold.execute({ ...args, reason: ' ' })).success, false);
+        assert.equal((await LuxmedKeepAvailabilityHold.execute({ ...args, userId: 11 })).success, false);
+        assert.equal((await LuxmedKeepAvailabilityHold.execute(args)).success, true);
+        return { message: 'какие дни?', rawResponse: 'какие дни?' };
+    });
+    assert.equal(store.policy(10)!.holdToken, token);
+    const event = globalDb.prepare("SELECT data FROM bot_events WHERE type='luxmed_hold_released' AND user_id=10 ORDER BY id DESC LIMIT 1").get() as { data: string };
+    assert.deepEqual(JSON.parse(event.data), { by: 'kept', reason: args.reason });
+    const newer = store.hold(10)!;
+    assert.equal((await availabilityTurn.run({ userId: 10, holdToken: token }, () => LuxmedKeepAvailabilityHold.execute(args))).success, false);
+    assert.equal(store.policy(10)!.holdToken, newer);
+    store.release(10, newer);
 });
 test('a stale conversation cannot add or remove an occupied schedule appointment', async () => {
     const { availabilityTurn } = await import('../luxmedConversation.ts');
@@ -1598,11 +1722,15 @@ test('confirmation requires the owning private chat and cannot be replayed', asy
     store.enroll(monitor.id, 10); const c = store.confirmation(10);
     store.stageSidecarMonitorPreview(10, monitor.id, monitor.accountId, c, [42], monitorRulesFingerprint(monitor),
         'Visit', digest([6, 'Visit', 1, 'Warszawa', []]), null);
+    store.saveConfirmationMessage(10, c.token, 501);
+    const removed: number[] = [], alerts: {text: string; show_alert?: boolean}[] = [];
     let callback: (q: any) => void = () => { }; let answers = 0;
-    initSmartBookingTools({ on: (_e: any, fn: any) => { callback = fn; }, answerCallbackQuery: async () => {
+    initSmartBookingTools({ on: (_e: any, fn: any) => { callback = fn; }, answerCallbackQuery: async (_id: string, options: {text: string; show_alert?: boolean}) => {
+        alerts.push(options);
         answers++;
         if (store.enrollment(monitor.id)?.state === 'active') throw new Error('Telegram delivery failed');
-    }, sendMessage: async () => ({}) } as any);
+    }, editMessageReplyMarkup: async (markup: any, options: any) => { assert.deepEqual(markup, { inline_keyboard: [] }); removed.push(options.message_id); },
+    sendMessage: async () => ({}) } as any);
     const oldReady = smartBooking.readiness, oldFetch = globalThis.fetch; smartBooking.readiness = async () => null;
     let deactivated = 0, enrolled = 0, legacyActive = true, serviceName = 'Visit';
     globalThis.fetch = async (url, init) => {
@@ -1635,13 +1763,26 @@ test('confirmation requires the owning private chat and cannot be replayed', asy
         assert.notEqual(store.enrollment(monitor.id)?.state, 'active');
         assert.equal(enrolled, 0);
         deactivateLuxmedMonitoring('legacy-other-confirm-test', 10);
+        const hold = store.hold(10)!, held = store.policy(10)!;
+        const confirmationRow = () => globalDb.prepare('SELECT confirmation_token,confirmation_expires FROM luxmed_availability WHERE user_id=10').get();
+        const pending = confirmationRow();
+        callback(query); await new Promise(r => setTimeout(r, 10));
+        assert.deepEqual(alerts.at(-1), {text: 'я ещё не разобрал твоё последнее сообщение. нажми кнопку ещё раз чуть позже.', show_alert: true});
+        assert.deepEqual(store.policy(10), held);
+        assert.deepEqual(confirmationRow(), pending);
+        assert.equal(store.confirmationMessage(10), 501);
+        assert.deepEqual(removed, []);
+        assert.equal(enrolled, 0);
+        assert.equal(store.release(10, hold), true);
         callback(query); await new Promise(r => setTimeout(r, 10)); assert.equal(store.enrollment(monitor.id)?.state, 'active');
         assert.equal((globalDb.prepare('SELECT city_name FROM luxmed_monitorings WHERE id=?').get(monitor.id) as { city_name: string }).city_name, 'Warszawa');
         assert.equal((globalDb.prepare('SELECT autobook FROM luxmed_monitorings WHERE id=?').get(monitor.id) as { autobook: number }).autobook, 0);
         assert.equal((await import('../userStore.ts')).getActiveLuxmedMonitoringsByUser(10).find(m => m.id === monitor.id)?.autobook, true);
-        callback(query); await new Promise(r => setTimeout(r, 10)); assert.equal(answers, 6); assert.equal(store.policy(10)?.revision, saved.revision);
+        callback(query); await new Promise(r => setTimeout(r, 10)); assert.equal(answers, 7); assert.equal(store.policy(10)?.revision, saved.revision);
         assert.equal(deactivated, 0);
         assert.equal(enrolled, 1);
+        assert.deepEqual(removed, [501]);
+        assert.equal(store.confirmationMessage(10), null);
         assert.match(store.enrollment(monitor.id)?.status || '', /Monitoring with confirmed availability/);
         const notices = globalDb.prepare("SELECT message FROM luxmed_notification_outbox WHERE user_id=10 AND id LIKE 'activation-%'").all() as { message: string }[];
         assert.equal(notices.filter(notice => notice.message.includes('автозапись LuxMed включена')).length, 1);

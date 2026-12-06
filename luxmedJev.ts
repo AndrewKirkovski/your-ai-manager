@@ -2,13 +2,22 @@ import { DateTime } from 'luxon';
 import { BOOKING_ZONE, compareFeasible, type FeasibleSlot } from './luxmedAvailability';
 
 const MODEL = 'typesafe/jev-1.13';
+let rulesOnlyRecorded = false;
 const preferenceCodes = new Map<string, string>([
     ['morning', 'morning'], ['prefer morning', 'morning'], ['rano', 'morning'],
+    ['утром', 'morning'], ['предпочитаю утром', 'morning'], ['лучше утром', 'morning'],
+    ['утро', 'morning'], ['предпочитаю утро', 'morning'], ['по утрам', 'morning'],
     ['afternoon', 'afternoon'], ['prefer afternoon', 'afternoon'], ['po południu', 'afternoon'],
+    ['после обеда', 'afternoon'], ['предпочитаю после обеда', 'afternoon'], ['лучше после обеда', 'afternoon'],
+    ['днем', 'afternoon'], ['днём', 'afternoon'], ['во второй половине дня', 'afternoon'],
     ['evening', 'evening'], ['prefer evening', 'evening'], ['wieczorem', 'evening'],
+    ['вечером', 'evening'], ['предпочитаю вечером', 'evening'], ['лучше вечером', 'evening'],
+    ['вечер', 'evening'], ['предпочитаю вечер', 'evening'], ['по вечерам', 'evening'],
     ['shortest journey', 'short_journey'], ['prefer shortest journey', 'short_journey'],
     ['prefer a short journey', 'short_journey'],
+    ['короткая дорога', 'short_journey'], ['предпочитаю короткую дорогу', 'short_journey'],
     ['more time between commitments', 'more_buffer'], ['prefer more buffer', 'more_buffer'],
+    ['больше времени между делами', 'more_buffer'], ['больше запаса времени', 'more_buffer'],
 ]);
 export function jevPreferenceCodes(preferences: string[]): string[] {
     // Only these fixed categories leave the bot. Free-form schedule or medical
@@ -21,6 +30,12 @@ export async function rankWithJev(candidates: FeasibleSlot[], preferences: strin
     const group = sorted.filter(c => c.day === sorted[0].day && c.taxiLegs === sorted[0].taxiLegs).slice(0, 5);
     const fallback = { candidate: sorted[0], source: 'rules' as const };
     const key = options.key ?? process.env.OPENROUTER_API_KEY;
+    if (!key && !rulesOnlyRecorded) {
+        // Keep this standalone ranker from opening the database on import.
+        const { recordEvent } = await import('./eventLog');
+        if (!rulesOnlyRecorded) recordEvent('luxmed_jev_rules_only', 'info');
+        rulesOnlyRecorded = true;
+    }
     const safePreferences = jevPreferenceCodes(preferences);
     if (!key || group.length === 1 || !safePreferences.length) return fallback;
     const facts = group.map((c, i) => ({

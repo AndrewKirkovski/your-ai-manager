@@ -1,3 +1,20 @@
+import type Database from 'better-sqlite3';
+
+export function applySmartHoldMigrations(db: Database.Database): void {
+    for (const [table, columns] of [
+        ['luxmed_availability', [['hold_at', 'INTEGER'], ['confirmation_message_id', 'INTEGER']]],
+        ['luxmed_notification_outbox', [['reply_markup', 'TEXT']]],
+    ] as const) {
+        const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+        for (const [name, type] of columns) {
+            if (!cols.some(c => c.name === name)) {
+                db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+                if (name === 'hold_at') db.exec('UPDATE luxmed_availability SET hold_at=updated_at WHERE hold_token IS NOT NULL');
+            }
+        }
+    }
+}
+
 export const SMART_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS luxmed_api_usage (
     hour TEXT NOT NULL, endpoint TEXT NOT NULL, account_id INTEGER NOT NULL,
@@ -22,8 +39,8 @@ CREATE TABLE IF NOT EXISTS luxmed_cancellation_reviews (
 );
 CREATE TABLE IF NOT EXISTS luxmed_availability (
     user_id INTEGER PRIMARY KEY REFERENCES users(user_id), revision INTEGER NOT NULL,
-    policy TEXT NOT NULL, state TEXT NOT NULL, hold_token TEXT,
-    confirmation_token TEXT, confirmation_expires INTEGER, updated_at INTEGER NOT NULL
+    policy TEXT NOT NULL, state TEXT NOT NULL, hold_token TEXT, hold_at INTEGER,
+    confirmation_token TEXT, confirmation_expires INTEGER, confirmation_message_id INTEGER, updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS luxmed_sidecar_monitor_previews (
     user_id INTEGER PRIMARY KEY REFERENCES users(user_id), monitoring_id TEXT NOT NULL,
@@ -98,6 +115,6 @@ CREATE TABLE IF NOT EXISTS luxmed_preparation_confirmations (
 );
 CREATE TABLE IF NOT EXISTS luxmed_notification_outbox (
     id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, message TEXT NOT NULL,
-    created_at INTEGER NOT NULL, delivered_at INTEGER, last_attempt_at INTEGER
+    created_at INTEGER NOT NULL, delivered_at INTEGER, last_attempt_at INTEGER, reply_markup TEXT
 );
 `;

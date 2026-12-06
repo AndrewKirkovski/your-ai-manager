@@ -336,6 +336,7 @@ const recentSearches=new Map<string,{started:number;result:Promise<LuxmedTerm[]>
 const searchWindows = new Map<string, { started: number; values: Map<string, LuxmedTerm[]> }>();
 export async function runLuxmedMonitoringCycle(): Promise<void> {
     const ended = smartStore.lifecycle();
+    smartStore.queueAvailabilityHoldReminders();
     if (ended.length > 1) await notifyOwner('luxmed_lifecycle', `LuxMed: закрыты мониторинги (${ended.length}):\n${ended.join('\n')}`, 0);
     luxmedUsage.flush();
     const day = new Date(Date.now()).toISOString().slice(0, 10);
@@ -343,7 +344,7 @@ export async function runLuxmedMonitoringCycle(): Promise<void> {
         luxmedUsage.prune();
         setBotState('luxmed_usage_pruned', day);
     }
-    if(botInstance)await smartStore.deliver((userId,message)=>safeSend(botInstance!,userId,message,undefined,{proactive:true}), userId => proactiveBlock(userId) === null);
+    if(botInstance)await smartStore.deliver((userId,message,replyMarkup)=>safeSend(botInstance!,userId,message,{reply_markup:replyMarkup},{proactive:true}), userId => proactiveBlock(userId) === null);
     await smartBooking.reconcile().catch(error => recordEvent('luxmed_monitor_failed', 'error', { data: { operation: 'reconcile', error: String(error) } }));
     if (!smartStore.workAccounts().length) return;
     const activeConfigs = getActiveLuxmedMonitorings();

@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
+import type TelegramBot from 'node-telegram-bot-api';
 import db from './database';
 import { BOOKING_ZONE, expandRule, validatePolicy, zonedTime, type AvailabilityPolicy, type BusyInterval, type Commitment, type Place } from './luxmedAvailability';
 import type { LuxmedTerm } from './luxmedAdapter';
 import { providerStreetMatches } from './googleRoutes';
 import { recordEvent } from './eventLog';
 
-export interface SavedPolicy { userId: number; revision: number; policy: AvailabilityPolicy; state: string; holdToken: string | null; }
+export interface SavedPolicy { userId: number; revision: number; policy: AvailabilityPolicy; state: string; holdToken: string | null; holdAt: number | null; }
 export interface Enrollment { monitoring_id: string; user_id: number; state: string; status: string; next_check: number; failures: number; desired_autobook: number | null; confirmed_fingerprint: string | null; confirmed_provider_fingerprint: string | null; confirmed_clinic_fingerprint: string | null; }
 export interface SelectedClinicIdentity { clinicId: number; sourceLabel: string; address: string; placeRevision: string; }
 export interface BookingAttempt {
@@ -169,7 +170,7 @@ export class SmartBookingStore {
     }
     policy(userId: number): SavedPolicy | null {
         const row = this.db.prepare('SELECT * FROM luxmed_availability WHERE user_id=?').get(userId) as any;
-        return row ? { userId, revision: row.revision, policy: JSON.parse(row.policy), state: row.state, holdToken: row.hold_token } : null;
+        return row ? { userId, revision: row.revision, policy: JSON.parse(row.policy), state: row.state, holdToken: row.hold_token, holdAt: row.hold_at } : null;
     }
     draft(userId: number, input: unknown): SavedPolicy {
         const policy = validatePolicy(input);
@@ -188,11 +189,38 @@ export class SmartBookingStore {
     hold(userId: number): string | null {
         if (!this.policy(userId)) return null;
         const token = randomUUID();
-        this.db.prepare('UPDATE luxmed_availability SET hold_token=?,confirmation_token=NULL WHERE user_id=?').run(token, userId);
+        this.db.transaction(() => {
+            this.db.prepare("DELETE FROM luxmed_notification_outbox WHERE user_id=? AND id LIKE 'hold:%' AND delivered_at IS NULL").run(userId);
+            this.db.prepare('UPDATE luxmed_availability SET hold_token=?,hold_at=? WHERE user_id=?').run(token, Date.now(), userId);
+        })();
         return token;
     }
     release(userId: number, token: string): boolean {
-        return this.db.prepare('UPDATE luxmed_availability SET hold_token=NULL WHERE user_id=? AND hold_token=?').run(userId, token).changes > 0;
+        return this.db.transaction(() => {
+            const released = this.db.prepare('UPDATE luxmed_availability SET hold_token=NULL,hold_at=NULL WHERE user_id=? AND hold_token=?').run(userId, token).changes > 0;
+            if (released) this.db.prepare('DELETE FROM luxmed_notification_outbox WHERE id=? AND delivered_at IS NULL').run(`hold:${token}`);
+            return released;
+        })();
+    }
+    queueAvailabilityHoldReminders(now = Date.now()): void {
+        const rows = this.db.prepare(`SELECT user_id,hold_token FROM luxmed_availability a
+            WHERE hold_token IS NOT NULL AND hold_at<=? AND EXISTS
+                (SELECT 1 FROM luxmed_monitorings m WHERE m.user_id=a.user_id AND m.active=1)`).all(now - 15 * 60000) as
+            { user_id: number; hold_token: string }[];
+        for (const row of rows) this.notify(`hold:${row.hold_token}`, row.user_id,
+            'поиск LuxMed на паузе, пока я не разберу твоё последнее сообщение. если расписание не менялось, нажми кнопку.',
+            { inline_keyboard: [[{ text: 'расписание не менялось', callback_data: `luxhold:${row.hold_token}` }]] });
+    }
+    confirmationMessage(userId: number): number | null {
+        return (this.db.prepare('SELECT confirmation_message_id FROM luxmed_availability WHERE user_id=?').get(userId) as
+            { confirmation_message_id: number | null } | undefined)?.confirmation_message_id ?? null;
+    }
+    saveConfirmationMessage(userId: number, token: string, messageId: number): boolean {
+        return this.db.prepare('UPDATE luxmed_availability SET confirmation_message_id=? WHERE user_id=? AND confirmation_token=?')
+            .run(messageId, userId, token).changes === 1;
+    }
+    clearConfirmationMessage(userId: number, messageId: number): void {
+        this.db.prepare('UPDATE luxmed_availability SET confirmation_message_id=NULL WHERE user_id=? AND confirmation_message_id=?').run(userId, messageId);
     }
     confirmation(userId: number): { token: string; revision: number } {
         const saved = this.policy(userId);
@@ -205,7 +233,7 @@ export class SmartBookingStore {
         }
         const token = randomUUID().slice(0, 18);
         this.db.prepare('UPDATE luxmed_availability SET confirmation_token=?,confirmation_expires=? WHERE user_id=?')
-            .run(token, Date.now() + 10 * 60000, userId);
+            .run(token, Date.now() + 24 * 3600000, userId);
         return { token, revision: saved.revision };
     }
     stageSidecarMonitorPreview(userId: number, monitoringId: string, accountId: number,
@@ -244,8 +272,8 @@ export class SmartBookingStore {
     }
     confirm(userId: number, token: string, revision: number): boolean {
         return this.db.transaction(() => {
-            const accepted = this.db.prepare(`UPDATE luxmed_availability SET state='confirmed',hold_token=NULL,confirmation_token=NULL
-                WHERE user_id=? AND revision=? AND confirmation_token=? AND confirmation_expires>?`)
+            const accepted = this.db.prepare(`UPDATE luxmed_availability SET state='confirmed',confirmation_token=NULL
+                WHERE user_id=? AND revision=? AND confirmation_token=? AND confirmation_expires>? AND hold_token IS NULL`)
                 .run(userId, revision, token, Date.now()).changes === 1;
             if (!accepted) return false;
             this.db.prepare(`UPDATE luxmed_preparation_confirmations SET state='confirmed',confirmation_token=NULL,confirmed_at=?
@@ -627,25 +655,31 @@ export class SmartBookingStore {
     blocks(userId: number): BusyInterval[] {
         return (this.db.prepare('SELECT value FROM luxmed_booking_blocks WHERE user_id=?').all(userId) as { value: string }[]).map(r => JSON.parse(r.value));
     }
-    notify(id: string, userId: number, message: string): void {
-        this.db.prepare('INSERT OR IGNORE INTO luxmed_notification_outbox(id,user_id,message,created_at) VALUES (?,?,?,?)').run(id, userId, message, Date.now());
+    notify(id: string, userId: number, message: string, replyMarkup?: TelegramBot.InlineKeyboardMarkup): void {
+        this.db.prepare('INSERT OR IGNORE INTO luxmed_notification_outbox(id,user_id,message,created_at,reply_markup) VALUES (?,?,?,?,?)')
+            .run(id, userId, message, Date.now(), replyMarkup ? JSON.stringify(replyMarkup) : null);
     }
-    async deliver(send: (userId: number, message: string) => Promise<unknown>, canDeliver?: (userId: number) => boolean): Promise<void> {
+    async deliver(send: (userId: number, message: string, replyMarkup?: TelegramBot.InlineKeyboardMarkup) => Promise<unknown>, canDeliver?: (userId: number) => boolean): Promise<void> {
         if (this.delivering) return;
         this.delivering = true;
         try {
             const messages = this.db.prepare(`SELECT * FROM luxmed_notification_outbox
                 WHERE delivered_at IS NULL AND (last_attempt_at IS NULL OR last_attempt_at<=?)
                 ORDER BY COALESCE(last_attempt_at, 0), created_at`)
-                .all(Date.now() - 60000) as { id: string; user_id: number; message: string }[];
+                .all(Date.now() - 60000) as { id: string; user_id: number; message: string; reply_markup: string | null }[];
             let attempted = 0;
             for (const m of messages) {
                 if (attempted >= 20) break;
+                if (m.id.startsWith('hold:') && (this.policy(m.user_id)?.holdToken !== m.id.slice(5)
+                    || !this.db.prepare('SELECT 1 FROM luxmed_monitorings WHERE user_id=? AND active=1 LIMIT 1').get(m.user_id))) {
+                    this.db.prepare('DELETE FROM luxmed_notification_outbox WHERE id=? AND delivered_at IS NULL').run(m.id);
+                    continue;
+                }
                 if (canDeliver && !canDeliver(m.user_id)) continue;
                 attempted++;
                 try {
                     this.db.prepare('UPDATE luxmed_notification_outbox SET last_attempt_at=? WHERE id=?').run(Date.now(), m.id);
-                    const receipt = await send(m.user_id, m.message);
+                    const receipt = await send(m.user_id, m.message, m.reply_markup ? JSON.parse(m.reply_markup) : undefined);
                     if (receipt == null || receipt === false) throw new Error('Telegram did not confirm delivery.');
                     this.db.prepare('UPDATE luxmed_notification_outbox SET delivered_at=? WHERE id=?').run(Date.now(), m.id);
                 } catch (error) {

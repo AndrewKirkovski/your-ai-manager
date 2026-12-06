@@ -1,12 +1,13 @@
 /** SQLite schema — single source of truth for database.ts. */
 
 import type Database from 'better-sqlite3';
-import { SMART_SCHEMA_SQL } from './luxmedSmartSchema';
+import { SMART_SCHEMA_SQL, applySmartHoldMigrations } from './luxmedSmartSchema';
 
 /** Apply idempotent ADD COLUMN migrations to an existing database. Safe to call
  * before CREATE INDEX statements that reference the new columns. Called by
  * database.ts on bot startup. */
 export function applyColumnMigrations(db: Database.Database): void {
+    applySmartHoldMigrations(db);
     for (const [table, columns] of [
         ['users', [['unreachable_at', 'TEXT'], ['unreachable_reason', 'TEXT'], ['last_inbound_at', 'TEXT'], ['silenced_at', 'TEXT'], ['silence_reason', 'TEXT']]],
         ['routines', [['last_fired_at', 'TEXT'], ['last_sent_slot', 'TEXT'], ['last_delivered_at', 'TEXT'], ['backoff_until', 'TEXT'], ['unanswered_streak', 'INTEGER NOT NULL DEFAULT 0']]],

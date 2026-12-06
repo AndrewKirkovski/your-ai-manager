@@ -63,7 +63,7 @@ import {
     SuggestExpressions,
 } from "./tools.stickercache";
 import { GetTokenUsage } from "./tools.tokens";
-import { LuxmedDraftAvailability, LuxmedSaveBookingLocation, LuxmedAvailabilityStatus, LuxmedPreviewAvailability, LuxmedPauseSmartBooking, LuxmedAvailabilityReviewed } from './tools.luxmedSmart';
+import { LuxmedDraftAvailability, LuxmedSaveBookingLocation, LuxmedAvailabilityStatus, LuxmedPreviewAvailability, LuxmedPauseSmartBooking, LuxmedKeepAvailabilityHold } from './tools.luxmedSmart';
 import { LuxmedSetScheduleAppointment, LuxmedListScheduleAppointments, LuxmedDeleteScheduleAppointment } from './tools.scheduleAppointments';
 
 export const tools = {
@@ -134,7 +134,7 @@ export const tools = {
     LuxmedAvailabilityStatus,
     LuxmedPreviewAvailability,
     LuxmedPauseSmartBooking,
-    LuxmedAvailabilityReviewed,
+    LuxmedKeepAvailabilityHold,
     LuxmedSetScheduleAppointment,
     LuxmedListScheduleAppointments,
     LuxmedDeleteScheduleAppointment,

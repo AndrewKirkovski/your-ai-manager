@@ -199,6 +199,7 @@ test('an invalidated confirmation never commits staged preparation', () => {
     const term = preparationTerm();
     store.stagePreparation(6, first.token, first.revision, [term]);
     const hold = store.hold(6)!;
+    store.draft(6, { ...policy, softPreferences: ['утром'] });
     assert.equal(store.confirm(6, first.token, first.revision), false);
     assert.equal(store.release(6, hold), true);
     const second = store.confirmation(6);

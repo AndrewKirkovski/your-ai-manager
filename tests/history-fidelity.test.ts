@@ -233,6 +233,8 @@ test('tool records render inside the wrapper, away from what the model says', ()
 test('rendering drops hidden tools, cuts long records and leaves user rows alone', () => {
     const hidden = 'текст\n\n[Tool: LuxmedAvailabilityReviewed]\nInput: {}\nOutput: {"success":false}\n';
     assert.equal(renderHistoryRow('assistant', hidden, 'x'), '<system>At x</system>\nтекст');
+    const kept = 'текст\n\n[Tool: LuxmedKeepAvailabilityHold]\nInput: {"reason":"неясное расписание"}\nOutput: {"success":true}\n';
+    assert.equal(renderHistoryRow('assistant', kept, 'x'), '<system>At x</system>\nтекст');
 
     const long = `\n\n[Tool: GetTasks]\nInput: {}\nOutput: ${'я'.repeat(500)}\n`;
     const rendered = renderHistoryRow('assistant', long, 'x');

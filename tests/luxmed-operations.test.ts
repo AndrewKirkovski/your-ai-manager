@@ -94,6 +94,132 @@ test('24 hours of idle five-second ticks make zero sidecar requests and still de
     finally { restore(); }
 });
 
+test('AI outage queues one hold button after 15 minutes, respects silence, and releases only its token', async () => {
+    reset(); monitor('outage-hold', 901, 901);
+    const { setBotState, setProactiveSilence } = await import('../userStore.ts');
+    const { initSmartBookingTools } = await import('../tools.luxmedSmart.ts');
+    const reconcile = smartBooking.reconcile, accounts = smartStore.workAccounts;
+    smartBooking.reconcile = async () => {};
+    smartStore.workAccounts = () => [];
+    globalThis.fetch = async () => { throw new Error('Hold pass must use database only'); };
+    const deliveries: { text: string; options: any }[] = [], removed: number[] = [], answers: string[] = [];
+    let callback: (query: any) => void = () => {}, finish: () => void = () => {};
+    const bot = { on: (_event: string, handler: any) => { callback = handler; },
+        sendMessage: async (_id: number, text: string, options: any) => { deliveries.push({ text, options }); return { message_id: deliveries.length }; },
+        editMessageReplyMarkup: async (markup: any, options: any) => { assert.deepEqual(markup, { inline_keyboard: [] }); removed.push(options.message_id); },
+        answerCallbackQuery: async (_id: string, options: any) => { answers.push(options.text); finish(); } } as any;
+    initLuxmedMonitor(bot); initSmartBookingTools(bot);
+    const token = smartStore.hold(901)!;
+    setBotState('provider_health', JSON.stringify({ since: clock, kind: 'credits' }));
+    const query = { id: 'hold-query', from: { id: 901 }, message: { message_id: 1, chat: { id: 901, type: 'private' } }, data: `luxhold:${token}` };
+    const click = async (value: any) => { const answered = new Promise<void>(resolve => { finish = resolve; }); callback(value); await answered; };
+    try {
+        clock += 15 * 60000 - 1;
+        await runLuxmedMonitoringCycle(); assert.equal(deliveries.length, 0);
+        clock++;
+        setProactiveSilence(901, true, 'fixture');
+        await runLuxmedMonitoringCycle(); await runLuxmedMonitoringCycle();
+        assert.equal(deliveries.length, 0);
+        assert.equal(db.prepare("SELECT COUNT(*) AS n FROM luxmed_notification_outbox WHERE id LIKE 'hold:%'").get().n, 1);
+        setProactiveSilence(901, false, 'fixture');
+        await runLuxmedMonitoringCycle(); await runLuxmedMonitoringCycle();
+        assert.equal(deliveries.length, 1);
+        assert.equal(deliveries[0].text, 'поиск LuxMed на паузе, пока я не разберу твоё последнее сообщение. если расписание не менялось, нажми кнопку.');
+        assert.deepEqual(deliveries[0].options.reply_markup.inline_keyboard, [[{ text: 'расписание не менялось', callback_data: `luxhold:${token}` }]]);
+        assert.equal(smartStore.policy(901)!.holdToken, token);
+        await click({ ...query, from: { id: 902 } }); assert.equal(smartStore.policy(901)!.holdToken, token);
+        await click(query); assert.equal(smartStore.policy(901)!.holdToken, null);
+        assert.equal(smartStore.policy(901)!.holdAt, null);
+        const newer = smartStore.hold(901)!;
+        await click(query); assert.equal(smartStore.policy(901)!.holdToken, newer);
+        assert.equal(answers.at(-1), 'кнопка устарела');
+        assert.deepEqual(removed, [1, 1]);
+        db.prepare("UPDATE luxmed_monitorings SET active=0 WHERE id='outage-hold'").run();
+        clock += 16 * 60000; await runLuxmedMonitoringCycle();
+        assert.equal(deliveries.length, 1);
+    } finally {
+        setProactiveSilence(901, false, 'fixture'); smartBooking.reconcile = reconcile; smartStore.workAccounts = accounts;
+        setBotState('provider_health', 'null'); restore();
+    }
+});
+
+test('a hold queues one button after 15 minutes while the provider is up', async () => {
+    reset(); monitor('healthy-hold', 903, 903);
+    const {isProviderDown} = await import('../providerHealth.ts');
+    const reconcile = smartBooking.reconcile, accounts = smartStore.workAccounts;
+    smartBooking.reconcile = async () => {};
+    smartStore.workAccounts = () => [];
+    globalThis.fetch = async () => { throw new Error('Hold pass must use database only'); };
+    const deliveries: {text: string; options: any}[] = [];
+    initLuxmedMonitor({sendMessage: async (_id: number, text: string, options: any) => {
+        deliveries.push({text, options}); return {message_id: deliveries.length};
+    }} as any);
+    const token = smartStore.hold(903)!;
+    try {
+        assert.equal(isProviderDown(), false);
+        clock += 15 * 60000 - 1;
+        await runLuxmedMonitoringCycle(); assert.equal(deliveries.length, 0);
+        clock++;
+        await runLuxmedMonitoringCycle(); await runLuxmedMonitoringCycle();
+        assert.equal(deliveries.length, 1);
+        assert.deepEqual(deliveries[0].options.reply_markup.inline_keyboard,
+            [[{text: 'расписание не менялось', callback_data: `luxhold:${token}`}]]);
+        assert.equal(db.prepare("SELECT COUNT(*) AS n FROM luxmed_notification_outbox WHERE id LIKE 'hold:%'").get().n, 1);
+    } finally { smartBooking.reconcile = reconcile; smartStore.workAccounts = accounts; restore(); }
+});
+
+test('a new hold deletes the previous undelivered hold button row', () => {
+    reset(); monitor('replaced-hold', 904, 904);
+    try {
+        const first = smartStore.hold(904)!;
+        clock += 15 * 60000;
+        smartStore.queueAvailabilityHoldReminders();
+        assert.ok(db.prepare('SELECT 1 FROM luxmed_notification_outbox WHERE id=? AND delivered_at IS NULL').get(`hold:${first}`));
+        smartStore.notify('unrelated-notice', 904, 'сообщение');
+        const second = smartStore.hold(904)!;
+        assert.notEqual(first, second);
+        assert.equal(smartStore.policy(904)!.holdToken, second);
+        assert.equal(db.prepare('SELECT 1 FROM luxmed_notification_outbox WHERE id=?').get(`hold:${first}`), undefined);
+        assert.equal(db.prepare("SELECT COUNT(*) AS n FROM luxmed_notification_outbox WHERE user_id=904 AND id LIKE 'hold:%' AND delivered_at IS NULL").get().n, 0);
+        assert.ok(db.prepare("SELECT 1 FROM luxmed_notification_outbox WHERE id='unrelated-notice'").get());
+    } finally { restore(); }
+});
+
+for (const staleReason of ['inactive monitor', 'replaced token'] as const) {
+    test(`delivery deletes a queued hold with ${staleReason} after silence ends`, async () => {
+        reset(); monitor('stale-hold', 905, 905);
+        const { setProactiveSilence } = await import('../userStore.ts');
+        const { proactiveBlock } = await import('../deliveryPolicy.ts');
+        const sent: string[] = [];
+        const send = async (_userId: number, message: string) => { sent.push(message); return { message_id: 1 }; };
+        const canDeliver = (userId: number) => proactiveBlock(userId) === null;
+        try {
+            setProactiveSilence(905, true, 'fixture');
+            const token = smartStore.hold(905)!;
+            clock += 15 * 60000;
+            smartStore.queueAvailabilityHoldReminders();
+            await smartStore.deliver(send, canDeliver);
+            assert.deepEqual(sent, []);
+            assert.ok(db.prepare('SELECT 1 FROM luxmed_notification_outbox WHERE id=? AND delivered_at IS NULL').get(`hold:${token}`));
+
+            if (staleReason === 'inactive monitor') {
+                db.prepare("UPDATE luxmed_monitorings SET active=0 WHERE id='stale-hold'").run();
+            } else {
+                // Leave the stale row in place to exercise delivery's own cleanup.
+                db.prepare("UPDATE luxmed_availability SET hold_token='replacement' WHERE user_id=905").run();
+            }
+            setProactiveSilence(905, false, 'fixture');
+            await smartStore.deliver(send, canDeliver);
+            assert.deepEqual(sent, []);
+            assert.equal(db.prepare('SELECT 1 FROM luxmed_notification_outbox WHERE id=?').get(`hold:${token}`), undefined);
+
+            smartStore.notify('ordinary-notice', 905, 'ordinary notification');
+            await smartStore.deliver(send, canDeliver);
+            assert.deepEqual(sent, ['ordinary notification']);
+        } finally { setProactiveSilence(905, false, 'fixture'); restore(); }
+    });
+}
+
 test('an active monitor stays within search, reservation, receipt, barrier and capability budgets for 24 hours', async () => {
     reset(); monitor();
     const calls = new Map<string, number[]>(); fakeSidecar(calls);

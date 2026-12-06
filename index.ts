@@ -24,7 +24,7 @@ import cron from 'node-cron';
 import { initLuxmedMonitor, runLuxmedMonitoringCycle } from './luxmedMonitor';
 import { initSmartBookingTools, availabilityContext } from './tools.luxmedSmart';
 import { smartStore } from './luxmedSmartStore';
-import { availabilityTurn } from './luxmedConversation';
+import { availabilityReplyTurn } from './luxmedConversation';
 import { slashMessageNeedsIngressHold } from './luxmedAvailabilityIngress';
 import { luxmedStatusText } from './luxmedStatus';
 import { OpenAIProvider } from './aiProvider.openai';
@@ -518,7 +518,7 @@ async function replyToUser(
         // Split static prefix (cacheable) from per-turn dynamic memory so Anthropic
         // prompt-caching reuses the long scaffolding across turns. The provider
         // handles concatenation for the OpenAI-compat path internally.
-        const result = await availabilityTurn.run({userId,holdToken:availabilityHoldToken},()=>AIService.streamAIResponse({
+        const result = await availabilityReplyTurn(userId,availabilityHoldToken,()=>AIService.streamAIResponse({
             userId,
             userMessage,
             systemPromptCachePrefix: getSystemPrompt(),

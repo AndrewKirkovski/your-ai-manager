@@ -274,10 +274,35 @@ test('a user message during an outage is stored and gets the fixed reply without
     await reportProviderError(CREDIT_ERROR);
     const fixture = scriptedProvider([]);
     const {bot, sent} = fakeBot();
-    await AIService.streamAIResponse({userId, userMessage: 'позвони врачу завтра', systemPrompt: '', bot, provider: fixture.provider, model: 'fixture'});
+    const result = await AIService.streamAIResponse({userId, userMessage: 'позвони врачу завтра', systemPrompt: '', bot, provider: fixture.provider, model: 'fixture'});
+    assert.equal(result.providerError, 'credits');
     assert.deepEqual(sent, [PROVIDER_DOWN_REPLY]);
     assert.equal(fixture.requests.length, 0);
     assert.deepEqual((await getMessageHistoryWithIds(userId)).map(m => [m.role, m.content]), [['user', 'позвони врачу завтра']]);
+});
+
+test('a transient user reply failure keeps the availability hold until a successful reply', async () => {
+    const {smartStore} = await import('../luxmedSmartStore.ts');
+    const {availabilityReplyTurn} = await import('../luxmedConversation.ts');
+    const userId = id++;
+    await setUser(blankUser(userId));
+    smartStore.draft(userId, {version: 1, timezone: 'Europe/Warsaw', originLocationId: 'home',
+        windows: [{weekdays: [1, 2, 3, 4, 5], from: '08:00', to: '20:00'}], commitments: [],
+        unresolved: [], softPreferences: [], maxTransitMinutes: 45, maxTaxiMinutes: 30, preparationConfirmed: false});
+    const token = smartStore.hold(userId)!;
+    const fail = () => { throw Object.assign(new Error('Overloaded'), {status: 529}); };
+    const fixture = scriptedProvider([fail, fail, fail, textTurn('понял')]);
+    const {bot, sent} = fakeBot();
+    const options = {userId, systemPrompt: '', bot, provider: withProviderHealth(fixture.provider), model: 'fixture', enableToolCalls: false};
+    const failed = await availabilityReplyTurn(userId, token, () => AIService.streamAIResponse({...options, userMessage: 'в четверг я занят'}));
+    assert.equal(failed.providerError, 'transient');
+    assert.equal(fixture.requests.length, 3);
+    assert.equal(sent.length, 1);
+    assert.equal(isProviderDown(), false);
+    assert.equal(smartStore.policy(userId)!.holdToken, token);
+    const succeeded = await availabilityReplyTurn(userId, token, () => AIService.streamAIResponse({...options, userMessage: 'расписание не менялось'}));
+    assert.equal(succeeded.providerError, undefined);
+    assert.equal(smartStore.policy(userId)!.holdToken, null);
 });
 
 test('vision credits failures report to the same persisted state', async () => {

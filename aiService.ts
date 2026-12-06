@@ -167,7 +167,7 @@ function deepStripSystemTagsInResult(value: unknown): unknown {
 /** Bookkeeping tools the model has to call that say nothing about the conversation.
  * Their calls stay out of history and out of `usedTools`, so an ordinary reply
  * reads as an ordinary reply. */
-const HISTORY_HIDDEN_TOOLS = new Set(['LuxmedAvailabilityReviewed']);
+const HISTORY_HIDDEN_TOOLS = new Set(['LuxmedAvailabilityReviewed', 'LuxmedKeepAvailabilityHold']);
 
 /** One tool record inside a stored assistant row, as written at the tool loop. */
 const STORED_TOOL_RECORD = /\n*\[Tool: ([^\]\n]+)\]\n(?:Input: (.*)\n)?(?:(?:Output|Error|Blocked): (.*)\n)?/g;
@@ -362,14 +362,15 @@ export class AIService {
     static async streamAIResponse(options: AIStreamOptions): Promise<AIStreamResult> {
         if (options.signal?.aborted) return {message: '', rawResponse: '', emptyReason: 'aborted'};
         if (isProviderDown()) {
-            if (options.proactive) return {message: '', rawResponse: '', providerError: providerDownKind()};
+            const kind = providerDownKind();
+            if (options.proactive) return {message: '', rawResponse: '', providerError: kind};
             if (options.shouldUpdateTelegram === false) throw new Error('AI provider is down');
             if ((options.addUserToHistory ?? true) && options.userMessage) {
                 await addMessageToHistory(options.userId, 'user', stripSystemTags(options.userMessage));
             }
             const sent = await safeSend(options.bot, options.userId, PROVIDER_DOWN_REPLY, undefined, {proactive: options.proactive});
             if (sent) options.onTextDelivered?.();
-            return {message: PROVIDER_DOWN_REPLY, rawResponse: PROVIDER_DOWN_REPLY};
+            return {message: PROVIDER_DOWN_REPLY, rawResponse: PROVIDER_DOWN_REPLY, providerError: kind};
         }
         const withDefaults = (opts: AIStreamOptions): AIStreamOptions => ({
             ...opts,

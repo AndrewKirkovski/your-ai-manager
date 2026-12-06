@@ -10,6 +10,7 @@ import { luxmedSearchSlots, luxmedGetMonitorings, luxmedGetServices, luxmedGetCi
 import { providerIdentityFingerprint, selectedDoctorNames, uniqueCityName, uniqueServiceName } from './luxmedProviderIdentity';
 import { providerCityMatches, resolveStreetAddress } from './googleRoutes';
 import { availabilityTurn, requireCurrentAvailabilityTurn } from './luxmedConversation';
+import { recordEvent } from './eventLog';
 
 let telegram: TelegramBot | null = null;
 const weekdays = ['', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
@@ -216,7 +217,7 @@ export function availabilityContext(userId: number): string {
     const saved = smartStore.policy(userId);
     if (!saved) return '';
     const review = saved.holdToken
-        ? ' If this message does not change scheduling, call LuxmedAvailabilityReviewed with the holdToken above before writing any text. Do not release a hold for an ambiguous scheduling message.'
+        ? ' Code releases this turn\'s hold after a successful reply. Call LuxmedKeepAvailabilityHold with a reason only when this message may change availability, locations or travel preferences and you cannot tell how. Ask the user to clarify.'
         : '';
     return `\nLuxMed availability: ${JSON.stringify(saved)}\nSaved locations: ${JSON.stringify([...smartStore.places(userId).values()])}\nWhen a message changes availability, use LuxmedDraftAvailability and clarify missing details. Never assume a reminder or due date blocks time. Never claim a policy is active before the user clicks its confirmation button.${review}\n`;
 }
@@ -224,6 +225,23 @@ export function availabilityContext(userId: number): string {
 export function initSmartBookingTools(bot: TelegramBot): void {
     telegram = bot;
     bot.on('callback_query', query => {
+        if (query.data?.startsWith('luxhold:')) {
+            void (async () => {
+                const userId = query.from.id, token = query.data!.slice('luxhold:'.length);
+                const released = query.message?.chat.type === 'private' && query.message.chat.id === userId
+                    && smartStore.release(userId, token);
+                if (released) recordEvent('luxmed_hold_released', 'info', { userId, data: { by: 'button' } });
+                try {
+                    if (query.message?.chat.type === 'private' && query.message.chat.id === userId) {
+                        await bot.editMessageReplyMarkup({ inline_keyboard: [] }, { chat_id: userId, message_id: query.message.message_id });
+                    }
+                } catch (error) {
+                    recordEvent('luxmed_button_cleanup_failed', 'warn', { userId, data: { error: String(error) } });
+                }
+                await bot.answerCallbackQuery(query.id, { text: released ? 'поиск LuxMed продолжен.' : 'кнопка устарела' }).catch(() => { });
+            })();
+            return;
+        }
         if (!query.data?.startsWith('luxconfirm:')) return;
         void (async () => {
             let activatingMonitorId: string | null = null;
@@ -231,6 +249,11 @@ export function initSmartBookingTools(bot: TelegramBot): void {
                 const [, monitorId, revisionText, token] = query.data!.split(':');
                 const userId = query.from.id;
                 if (query.message?.chat.type !== 'private' || query.message.chat.id !== userId) throw new UserFacingError('Confirm in your private chat.', 'подтверждать надо у меня в личке.');
+                const requireNoHold = () => {
+                    if (smartStore.policy(userId)?.holdToken) throw new UserFacingError('The latest message still needs review.',
+                        'я ещё не разобрал твоё последнее сообщение. нажми кнопку ещё раз чуть позже.');
+                };
+                requireNoHold();
                 const monitor = getActiveLuxmedMonitoringsByUser(userId).find(m => m.id === monitorId);
                 if (!monitor) throw new UserFacingError('Monitoring is no longer active.', 'этот поиск записи уже выключен.');
                 if (!smartStore.soleAccountOwner(userId, monitor.accountId)) throw sharedAccountError();
@@ -251,6 +274,7 @@ export function initSmartBookingTools(bot: TelegramBot): void {
                 if (verifiedSelectedClinics(monitor, providerIdentity.cityName).fingerprint !== staged.clinicIdentityFingerprint)
                     throw new UserFacingError('A selected clinic changed since the preview. Request a new preview.', `выбранная клиника поменялась, пока ты смотрел правила. ${AGAIN_RU}`);
                 const accepted = smartStore.db.transaction(() => {
+                    requireNoHold();
                     const currentMonitor = getActiveLuxmedMonitoringsByUser(userId).find(m => m.id === monitor.id && m.accountId === monitor.accountId);
                     if (!currentMonitor || monitorRulesFingerprint(currentMonitor) !== staged.monitorFingerprint)
                         throw new UserFacingError('Monitor booking rules changed. Request a new preview.', `правила поиска записи поменялись. ${AGAIN_RU}`);
@@ -271,6 +295,9 @@ export function initSmartBookingTools(bot: TelegramBot): void {
                 })();
                 if (!accepted) throw new UserFacingError('Availability changed. Request a new preview.', `расписание поменялось. ${AGAIN_RU}`);
                 activatingMonitorId = monitorId;
+                await removeConfirmationButton(bot, userId).catch(error => {
+                    recordEvent('luxmed_button_cleanup_failed', 'warn', { userId, data: { error: String(error) } });
+                });
                 await luxmedEnrollSmartAccount(monitor.accountId, staged.autoMonitorIds);
                 if ((await luxmedGetMonitorings(monitor.accountId)).some(m => m.active && m.autobook)) {
                     throw new UserFacingError('A sidecar automatic monitor is still active. Smart booking remains paused.', 'старая автозапись в LuxMed всё ещё включена, поэтому новую пока не включаю.');
@@ -328,6 +355,18 @@ export function initSmartBookingTools(bot: TelegramBot): void {
             }
         })();
     });
+}
+
+async function removeConfirmationButton(bot: TelegramBot, userId: number): Promise<void> {
+    const messageId = smartStore.confirmationMessage(userId);
+    if (messageId === null) return;
+    try { await bot.editMessageReplyMarkup({ inline_keyboard: [] }, { chat_id: userId, message_id: messageId }); }
+    catch (error) {
+        if (!(error instanceof Error) || !['message is not modified', 'message to edit not found', "message can't be edited"]
+            .some(message => error.message.includes(message))) throw error;
+    } finally {
+        smartStore.clearConfirmationMessage(userId, messageId);
+    }
 }
 
 export const LuxmedDraftAvailability: Tool = {
@@ -440,8 +479,16 @@ export const LuxmedPreviewAvailability: Tool = {
         });
         for (const part of htmlChunks(lines)) await telegram.sendMessage(userId, part, { parse_mode: 'HTML' });
         requireCurrentConversation(userId);
-        await telegram.sendMessage(userId, smartConfirmPromptRu(monitor.autobook), { parse_mode: 'HTML',
+        await removeConfirmationButton(telegram, userId).catch(error => {
+            recordEvent('luxmed_button_cleanup_failed', 'warn', { userId, data: { error: String(error) } });
+        });
+        requireCurrentConversation(userId);
+        const sent = await telegram.sendMessage(userId, smartConfirmPromptRu(monitor.autobook), { parse_mode: 'HTML',
             reply_markup: { inline_keyboard: [[{ text: 'подтверждаю', callback_data: `luxconfirm:${monitor.id}:${confirmation.revision}:${confirmation.token}` }]] } });
+        if (!smartStore.saveConfirmationMessage(userId, confirmation.token, sent.message_id)) {
+            await telegram.editMessageReplyMarkup({ inline_keyboard: [] }, { chat_id: userId, message_id: sent.message_id });
+            throw new Error('Availability changed while sending the confirmation. Request a new preview.');
+        }
         return { success: true, message: monitor.autobook
             ? 'Preview and confirmation button sent. Await the user clicking Confirm. Confirm is a ONE-TIME confirmation of these rules, not of a slot: after it, the bot books the first suitable slot automatically without asking the user about each slot. Never tell the user they will confirm individual slots.'
             : 'Preview and confirmation button sent. Await the user clicking Confirm. Confirm is a ONE-TIME confirmation of these rules: this monitor only notifies about suitable slots and never books by itself.' };
@@ -451,18 +498,14 @@ export const LuxmedPauseSmartBooking: Tool = {
     name: 'LuxmedPauseSmartBooking', description: 'Pause all smart booking immediately for this user.', parameters: { type: 'object', properties: {} },
     execute: async ({ userId }: { userId: number }) => { smartStore.pause(userId); return { success: true, message: 'Smart booking paused.' }; },
 };
-export const LuxmedAvailabilityReviewed: Tool = {
-    name: 'LuxmedAvailabilityReviewed', description: 'Release the temporary incoming-message hold only after determining this message does NOT change availability, locations or travel preferences. Never use for an ambiguous schedule change. Use the exact hold token from current context.',
-    parameters: { type: 'object', properties: { hold_token: { type: 'string' } }, required: ['hold_token'] },
-    execute: async ({ userId, hold_token }: { userId: number; hold_token: string }) => {
+export const LuxmedKeepAvailabilityHold: Tool = {
+    name: 'LuxmedKeepAvailabilityHold', description: 'Keep this turn\'s availability hold only when the message may change availability, locations or travel preferences and you cannot tell how. Give the reason and ask the user to clarify.',
+    parameters: { type: 'object', properties: { reason: { type: 'string' } }, required: ['reason'] },
+    execute: async ({ userId, reason }: { userId: number; reason: string }) => {
         const turn = availabilityTurn.getStore();
-        if (!turn || turn.userId !== userId) return { success: false };
-        // The prompt still shows the token for the rest of this chain, so a repeat
-        // call is normal. It touches nothing, so a newer hold stays in place.
-        if (hold_token && turn.releasedToken === hold_token) return { success: true };
-        if (turn.holdToken !== hold_token || !smartStore.release(userId, hold_token)) return { success: false, message: 'This hold token is not current. Do not retry.' };
-        turn.holdToken = null; // this turn released its own hold; a newer message sets a new token and still rejects it
-        turn.releasedToken = hold_token;
+        if (!turn || turn.userId !== userId || !turn.holdToken || turn.holdToken !== smartStore.policy(userId)?.holdToken
+            || typeof reason !== 'string' || !reason.trim() || reason.length > 1000) return { success: false };
+        turn.keepReason = reason.trim();
         return { success: true };
     },
 };
