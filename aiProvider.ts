@@ -21,11 +21,16 @@ export type AssistantBlock =
     | { type: 'text'; text: string }
     | { type: 'tool_use'; id: string; name: string; input: unknown };
 
+export interface ProviderImage {
+    mediaType: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif';
+    base64: string;
+}
+
 export type ProviderMessage =
-    | { role: 'user'; content: string }
+    | { role: 'user'; content: string; images?: ProviderImage[] }
     /** `blocks` is the turn exactly as streamed, for providers that must replay it unchanged. */
     | { role: 'assistant'; content: string; toolCalls?: ToolCallInfo[]; blocks?: AssistantBlock[] }
-    | { role: 'tool_result'; toolCallId: string; content: string };
+    | { role: 'tool_result'; toolCallId: string; content: string; images?: ProviderImage[] };
 
 // --- Stream chunk types ---
 

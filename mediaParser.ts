@@ -16,6 +16,7 @@ import { gatherAllPackEmojis } from './stickerSetCache';
 import { extractFramesFromWebm, stitchFramesHorizontal } from './stickerFrames';
 import { renderTgsFrames } from './tgsRenderer';
 import sharp from 'sharp';
+import type {ProviderImage} from './aiProvider';
 import {reportProviderError} from './providerHealth';
 
 // ============== TYPE DEFINITIONS ==============
@@ -24,6 +25,7 @@ export type MediaType = 'voice' | 'photo' | 'sticker' | 'location' | 'text' | 'u
 
 export interface ParsedMedia {
     type: MediaType;
+    image?: ProviderImage;
     content: string;           // Transcribed text or description
     originalType: string;      // e.g., 'voice', 'photo', 'sticker'
     metadata?: {
@@ -334,15 +336,11 @@ export class MediaParser {
      * If caption is provided, uses it to focus the analysis.
      */
     async parsePhoto(photos: PhotoSize[], caption: string | undefined, userId: number): Promise<ParsedMedia> {
+        const bestPhoto = photos[photos.length - 1];
+        let image: ProviderImage | undefined;
         try {
-            // Get highest resolution photo (last in array)
-            const bestPhoto = photos[photos.length - 1];
-
             // Step 1: Download photo from Telegram
-            const imageBuffer = await this.downloadFile(bestPhoto.file_id);
-
-            // Step 2: Convert to base64 for Vision API
-            const base64Image = imageBuffer.toString('base64');
+            image = await this.downloadPhoto(bestPhoto.file_id);
 
             // Step 3: Build prompt — caption-aware if provided
             const prompt = caption
@@ -354,11 +352,12 @@ export class MediaParser {
                   'Be concise but thorough.';
 
             // Step 4: Analyze with Claude Vision
-            const description = await this.analyzeImageBase64(base64Image, prompt, userId, 500, 'vision_photo');
+            const description = await this.analyzeImageBase64(image.base64, prompt, userId, 500, 'vision_photo');
 
             return {
                 type: 'photo',
                 content: description,
+                image,
                 originalType: 'photo',
                 metadata: {
                     fileSize: bestPhoto.file_size,
@@ -374,6 +373,8 @@ export class MediaParser {
                 type: 'photo',
                 content: '[Image could not be analyzed]',
                 originalType: 'photo',
+                image,
+                metadata: { fileId: bestPhoto?.file_id, fileSize: bestPhoto?.file_size },
                 error: error instanceof Error ? error.message : 'Unknown vision error'
             };
         }
@@ -417,14 +418,20 @@ export class MediaParser {
         return response.choices[0]?.message?.content || 'Unable to analyze image';
     }
 
-    /**
-     * Re-analyze a previously sent image by Telegram file_id with a custom prompt.
-     * Used by the AnalyzeImage tool for follow-up analysis.
-     */
-    async analyzeImageByFileId(fileId: string, prompt: string, userId: number): Promise<string> {
+    /** Download and normalize a photo for both vision descriptions and chat. */
+    async downloadPhoto(fileId: string): Promise<ProviderImage> {
         const imageBuffer = await this.downloadFile(fileId);
-        const base64 = imageBuffer.toString('base64');
-        return this.analyzeImageBase64(base64, prompt, userId, 800, 'vision_photo_reanalyze');
+        // Telegram photos are JPEG. Re-encoding also handles other input formats
+        // and strips metadata, so the declared media type always matches the bytes.
+        const pipeline = sharp(imageBuffer).rotate().resize({
+            width: 1568, height: 1568, fit: 'inside', withoutEnlargement: true,
+        });
+        let encoded = await pipeline.clone().jpeg({ quality: 90 }).toBuffer();
+        if (encoded.length > 5 * 1024 * 1024) {
+            encoded = await pipeline.jpeg({ quality: 60 }).toBuffer();
+        }
+        if (encoded.length > 5 * 1024 * 1024) throw new Error('Photo exceeds 5 MB after scaling');
+        return { mediaType: 'image/jpeg', base64: encoded.toString('base64') };
     }
 
     // ============== STICKER PARSING ==============
@@ -817,7 +824,7 @@ export class MediaParser {
                 return parsed.content;
 
             case 'photo':
-                return `[User sent a photo]\nImage description: ${parsed.content}\n[End of photo description]`;
+                return `[User sent a photo]\nThe attached photo is the authority; the text description may be wrong. Recognize people and places from Memory.\nImage description: ${parsed.content}\n[End of photo description]`;
 
             case 'sticker': {
                 const m = parsed.metadata ?? {};

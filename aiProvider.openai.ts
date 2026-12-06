@@ -5,9 +5,17 @@ import type {
     CompletionRequest,
     StreamChunk,
     ProviderMessage,
+    ProviderImage,
     ToolDefinition,
 } from './aiProvider';
 import { resolveThinkingConfig, resolveOutputConfig, floorMaxTokensForThinking, DEFAULT_EFFORT } from './aiProvider';
+
+function imageParts(images: ProviderImage[]): OpenAI.ChatCompletionContentPartImage[] {
+    return images.map(image => ({
+        type: 'image_url',
+        image_url: { url: `data:${image.mediaType};base64,${image.base64}` },
+    }));
+}
 
 export class OpenAIProvider implements AIProvider {
     readonly name = 'openai';
@@ -175,9 +183,20 @@ export class OpenAIProvider implements AIProvider {
             result.push({ role: 'system', content: systemPrompt });
         }
 
+        const toolImages: ProviderImage[] = [];
+        const flushToolImages = () => {
+            if (toolImages.length) {
+                result.push({ role: 'user', content: imageParts(toolImages) });
+                toolImages.length = 0;
+            }
+        };
+
         for (const msg of messages) {
+            if (msg.role !== 'tool_result') flushToolImages();
             if (msg.role === 'user') {
-                result.push({ role: 'user', content: msg.content });
+                result.push({ role: 'user', content: msg.images?.length
+                    ? [...imageParts(msg.images), { type: 'text', text: msg.content }]
+                    : msg.content });
             } else if (msg.role === 'assistant') {
                 const assistantMsg: OpenAI.ChatCompletionAssistantMessageParam = {
                     role: 'assistant',
@@ -197,8 +216,12 @@ export class OpenAIProvider implements AIProvider {
                     tool_call_id: msg.toolCallId,
                     content: msg.content,
                 });
+                if (msg.images?.length) {
+                    toolImages.push(...msg.images);
+                }
             }
         }
+        flushToolImages();
 
         return result;
     }

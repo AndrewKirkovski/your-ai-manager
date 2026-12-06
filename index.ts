@@ -54,6 +54,8 @@ import {
 } from "./userStore";
 import {addUserTask, generateShortId, addMessageToHistory} from './userStore';
 import {AIService} from './aiService';
+import type {ProviderImage} from './aiProvider';
+import {turnImages} from './turnImages';
 import {safeSend, stripSystemTags, textify} from './telegramFormat';
 import {runHistoryCompaction} from './historyCompaction';
 import {runStyleScan} from './styleScan';
@@ -1160,7 +1162,7 @@ bot.onText(/\/start/, serialTextHandler(async (msg) => {
 async function processIncomingMessage(
     msg: TelegramBot.Message,
     userId: number,
-): Promise<{ content: string; logIndicator: string } | null> {
+): Promise<{ content: string; logIndicator: string; image?: ProviderImage } | null> {
     // Resolve any custom (premium) emoji entities in the user's text/caption
     // through the sticker_cache, so the AI sees descriptions of unfamiliar
     // emojis instead of just unicode fallback chars.
@@ -1171,12 +1173,14 @@ async function processIncomingMessage(
 
     let processedContent: string;
     let logIndicator: string;
+    let image: ProviderImage | undefined;
 
     if (hasMedia) {
         // Show typing indicator while processing media
         await bot.sendChatAction(msg.chat.id, 'typing');
 
         const parsed = await mediaParser.parseMedia(msg, userId);
+        image = parsed.image;
 
         if (parsed.error && !parsed.content) {
             await safeSend(bot, msg.chat.id, 'Could not process this media. Please try sending text instead.');
@@ -1222,7 +1226,7 @@ async function processIncomingMessage(
     // INTENTIONALLY wrap in <system> and go directly to streamAIResponse.
     processedContent = stripSystemTags(processedContent);
 
-    return { content: processedContent, logIndicator };
+    return { content: processedContent, logIndicator, image };
 }
 
 bot.onText(/^\/(stop|resume)(?:@\w+)?\s*$/i, serialTextHandler(async (msg, match) => {
@@ -1347,7 +1351,8 @@ bot.on('message', (msg) => {
 
             // Append to history NOW — the burst reply path uses
             // addUserToHistory=false and reads recent history straight from DB.
-            await addMessageToHistory(userId, 'user', processed.content);
+            const rowId = await addMessageToHistory(userId, 'user', processed.content);
+            if (processed.image) turnImages.set(userId, rowId, processed.image);
             // Mark fresh user input pending so fireBurstReply knows there's
             // something to address (and isn't fooled by an intervening cron
             // ping leaving an assistant row as the most-recent history entry).

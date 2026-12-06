@@ -6,6 +6,7 @@ import type {
     CompletionRequest,
     StreamChunk,
     ProviderMessage,
+    ProviderImage,
     ToolDefinition,
 } from './aiProvider';
 import { resolveThinkingConfig, resolveOutputConfig, floorMaxTokensForThinking, DEFAULT_EFFORT } from './aiProvider';
@@ -21,6 +22,13 @@ function parseToolInput(json: string): unknown {
     } catch {
         return {};
     }
+}
+
+function imageBlocks(images: ProviderImage[]): Anthropic.ImageBlockParam[] {
+    return images.map(image => ({
+        type: 'image',
+        source: { type: 'base64', media_type: image.mediaType, data: image.base64 },
+    }));
 }
 
 export class AnthropicProvider implements AIProvider {
@@ -276,7 +284,9 @@ export class AnthropicProvider implements AIProvider {
 
         for (const msg of messages) {
             if (msg.role === 'user') {
-                result.push({ role: 'user', content: msg.content });
+                result.push({ role: 'user', content: msg.images?.length
+                    ? [...imageBlocks(msg.images), { type: 'text', text: msg.content }]
+                    : msg.content });
             } else if (msg.role === 'assistant') {
                 if (msg.blocks?.length) {
                     result.push({ role: 'assistant', content: msg.blocks as Anthropic.ContentBlockParam[] });
@@ -310,10 +320,13 @@ export class AnthropicProvider implements AIProvider {
                 const toolResultBlock: Anthropic.ToolResultBlockParam = {
                     type: 'tool_result',
                     tool_use_id: msg.toolCallId,
-                    content: msg.content,
+                    content: msg.images?.length
+                        ? [...imageBlocks(msg.images), { type: 'text', text: msg.content }]
+                        : msg.content,
                 };
 
-                if (last && last.role === 'user' && Array.isArray(last.content)) {
+                if (last && last.role === 'user' && Array.isArray(last.content)
+                    && last.content.every(block => block.type === 'tool_result')) {
                     // Merge into existing user message
                     (last.content as Anthropic.ToolResultBlockParam[]).push(toolResultBlock);
                 } else {

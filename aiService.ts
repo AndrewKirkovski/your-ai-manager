@@ -4,7 +4,8 @@ import {executeTool, getAllToolDefinitions, tools} from './tools';
 import {formatDateHuman, formatNowForPrompt} from "./dateUtils";
 import {safeSend, safeEdit, stripSystemTags, stripInternalMarkers, exceedsTelegramLimit, mdToTelegramHtml} from './telegramFormat';
 import {DEFAULT_EFFORT, FORCED_ANSWER_EFFORT, ROUTE_EFFORT} from './aiProvider';
-import type {AIProvider, AssistantBlock, ProviderMessage, ToolCallInfo, ToolDefinition} from './aiProvider';
+import type {AIProvider, AssistantBlock, ProviderImage, ProviderMessage, ToolCallInfo, ToolDefinition} from './aiProvider';
+import {turnImages} from './turnImages';
 import {classifyProviderError, isAbortLikeError} from './providerErrors';
 import type {ProviderErrorKind} from './providerErrors';
 import {isProviderDown, providerDownKind, PROVIDER_DOWN_REPLY} from './providerHealth';
@@ -109,6 +110,8 @@ export interface AIStreamOptions {
 export interface AIStreamResult {
     message: string;
     rawResponse: string;
+    /** Visible model text at this depth or below, excluding tool records and synthetic replies. */
+    hasModelText?: boolean;
     providerError?: ProviderErrorKind;
     toolCalls?: ToolCallInfo[];
     /**
@@ -1010,6 +1013,13 @@ export class AIService {
                             delete (result as { images?: string[] }).images;
                         }
 
+                        // Native tool images bypass text serialization and history.
+                        let images: ProviderImage[] | undefined;
+                        if (toolName === 'AnalyzeImage' && result && typeof result === 'object' && 'images' in result) {
+                            images = (result as { images?: ProviderImage[] }).images;
+                            delete (result as { images?: ProviderImage[] }).images;
+                        }
+
                         // Log result summary
                         const resultStr = JSON.stringify(deepStripSystemTagsInResult(result));
                         const logSummary = resultStr.length > 500
@@ -1025,6 +1035,7 @@ export class AIService {
                             role: 'tool_result',
                             toolCallId: toolCall.id,
                             content: resultStr,
+                            ...(images?.length ? { images } : {}),
                         });
 
                         if (!hiddenFromHistory) {
@@ -1127,12 +1138,21 @@ export class AIService {
             const ownRanOut = stopReason === 'max_tokens' && toolCalls.length === 0;
             const ranOutOfTokens = recursiveResult ? !!recursiveResult.ranOutOfTokens : ownRanOut;
             const usedTools = toolCalls.some(tc => !HISTORY_HIDDEN_TOOLS.has(tc.name)) || !!recursiveResult?.usedTools;
+            const hasModelText = hasVisibleText(aiResponseAccumulated) || !!recursiveResult?.hasModelText;
+
+            // Only a completed model reply answers photos; tool records and fallback lines do not.
+            if (currentRecursionDepth === 0 && shouldUpdateTelegram && !options.proactive && hasModelText
+                && !options.signal?.aborted && !recursiveResult?.emptyReason && !recursiveResult?.providerError
+                && !ranOutOfTokens && !refused && !recursiveResult?.refused) {
+                turnImages.markAnswered(userId, baseMessages.flatMap(m => m.role === 'user' ? m.images ?? [] : []));
+            }
 
             return {
                 message: aiResponseAccumulated,
                 // This level's text, tool records and everything below it, so the
                 // row depth 0 writes keeps tool records from every depth.
                 rawResponse: historyResponseAccumulated,
+                ...(hasModelText ? { hasModelText: true } : {}),
                 ...(recursiveResult?.emptyReason ? { emptyReason: recursiveResult.emptyReason } : {}),
                 ...(recursiveResult?.providerError ? {providerError: recursiveResult.providerError} : {}),
                 toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
@@ -1230,6 +1250,7 @@ export class AIService {
             return {
                 message: userText,
                 rawResponse: userText,
+                providerError: kind,
             };
         }
     }
@@ -1245,8 +1266,10 @@ export class AIService {
     private static async buildBaseMessages(userId: number, userMessage: string, alreadyInHistory: boolean): Promise<ProviderMessage[]> {
         const messages = await this.getRecentMessages(userId, 30);
         if (userMessage) {
-            if (alreadyInHistory && messages[messages.length - 1]?.role === 'user') messages.pop();
-            messages.push({ role: 'user', content: userMessage });
+            const stored = alreadyInHistory && messages[messages.length - 1]?.role === 'user' ? messages.pop() : undefined;
+            messages.push({ role: 'user', content: userMessage,
+                ...(stored?.role === 'user' && stored.images ? { images: stored.images } : {}),
+            });
         }
 
         // The 4.6+ models reject a conversation that ends with an assistant
@@ -1281,6 +1304,7 @@ export class AIService {
         return recentMessages.map(m => ({
             role: m.role as 'user' | 'assistant',
             content: renderHistoryRow(m.role as 'user' | 'assistant', m.content, formatDateHuman(m.timestamp)),
+            ...(m.role === 'user' ? { images: turnImages.get(userId, m.id) } : {}),
         }));
     }
 }

@@ -4,7 +4,7 @@ import {getMediaParser} from "./mediaParser";
 
 export const AnalyzeImage: Tool = {
     name: 'AnalyzeImage',
-    description: 'Re-analyze a recently sent photo with a specific focus/prompt. Use when the user asks to look at a previous photo differently (e.g., count calories, read text, identify objects, evaluate mood of people in the photo).',
+    description: 'Look at a recently sent photo with a specific focus/prompt. Returns the photo itself for you to inspect. Use when the user asks about a previous photo (e.g., count calories, read text, identify objects, evaluate mood of people in the photo).',
     parameters: {
         type: 'object',
         properties: {
@@ -21,6 +21,9 @@ export const AnalyzeImage: Tool = {
     },
     execute: async (args: { userId: number; prompt: string; image_index?: number }) => {
         const index = args.image_index ?? 0;
+        if (!Number.isInteger(index) || index < 0) {
+            return { success: false, message: 'image_index must be a non-negative integer.' };
+        }
         const images = await getRecentImages(args.userId, index + 1);
 
         if (images.length === 0) {
@@ -35,20 +38,21 @@ export const AnalyzeImage: Tool = {
         const mediaParser = getMediaParser();
 
         try {
-            const analysis = await mediaParser.analyzeImageByFileId(image.fileId, args.prompt, args.userId);
+            const photo = await mediaParser.downloadPhoto(image.fileId);
             return {
                 success: true,
-                analysis,
+                prompt: args.prompt,
+                images: [photo],
                 image_info: {
                     original_caption: image.caption,
                     original_description: image.description,
                     sent_at: image.timestamp.toISOString(),
                 }
             };
-        } catch (error) {
+        } catch {
             return {
                 success: false,
-                message: `Failed to analyze image: ${error instanceof Error ? error.message : String(error)}`
+                message: 'Could not download this photo. Ask the user to send it again.'
             };
         }
     }

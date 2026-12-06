@@ -168,7 +168,9 @@ When user shares facts about themselves, SAVE them:
 export const MEDIA_UNDERSTANDING_PROMPT = `
 MEDIA INPUT FORMATS:
 - Voice: transcribed text, treat as direct speech
-- Photo: "[User sent a photo]" + description. Recent photos are cached and can be re-analyzed.
+- Photo: "[User sent a photo]" + description and, for the current turn, the attached photo.
+  The attached photo is the authority. The text description may be wrong. Recognize people and places from Memory.
+  Earlier turns keep only the description; use AnalyzeImage to see a previous photo again.
   If user asks about a previous photo (e.g., "count calories", "what brand is that", "read the text"),
   use the AnalyzeImage tool with a focused prompt. image_index=0 is the most recent photo.
 - Sticker / animated sticker / video sticker: multi-line block with "cache_key:", emojis, pack name, and "analysis:" line. The cache_key is a stable identifier — see STICKER MEANING CACHE below.
