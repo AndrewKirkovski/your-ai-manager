@@ -1832,10 +1832,11 @@ export function readDashboardEvents(filter: DashboardEventFilter) {
 export function readDashboardHistory() {
     const users = db.prepare(
         "SELECT user_id AS userId,(SELECT COUNT(*) FROM message_history m WHERE m.user_id=u.user_id) AS rows," +
+        "(SELECT COUNT(*) FROM message_history m WHERE m.user_id=u.user_id AND role='user') AS userRows," +
         "(SELECT COUNT(*) FROM message_history m WHERE m.user_id=u.user_id AND substr(m.content,1,25)='<system>Compacted summary') AS compactedRows," +
         "(SELECT ts FROM bot_events e WHERE e.user_id=u.user_id AND type='history_compaction' ORDER BY id DESC LIMIT 1) AS lastCompactionAt " +
         "FROM users u WHERE user_id!=0 ORDER BY user_id"
-    ).all() as {userId: number; rows: number; compactedRows: number; lastCompactionAt: string | null}[];
+    ).all() as {userId: number; rows: number; userRows: number; compactedRows: number; lastCompactionAt: string | null}[];
     const series = db.prepare('SELECT day,user_id AS userId,rows FROM history_snapshots ORDER BY day,user_id')
         .all() as {day: string; userId: number; rows: number}[];
     return {users: users.map(user => ({...user, lastCompaction: readDashboardEvents({
@@ -1855,4 +1856,40 @@ export function runDatabaseQuickCheck(now = Date.now()): void {
     try { result = (db.pragma('quick_check') as {quick_check: string}[]).map(row => row.quick_check).join('; '); }
     catch (error) { result = error instanceof Error ? error.message : 'Integrity check failed'; }
     setBotState('database_quick_check', JSON.stringify({checkedAt: new Date(now).toISOString(), result}));
+}
+
+/** Time-bounded operational events. */
+export function readOwnerEvents(from: number, to: number) {
+    const rows = db.prepare('SELECT id,ts,type,level,user_id AS userId,ref,data FROM bot_events WHERE ts>=? AND ts<=? ORDER BY ts,id')
+        .all(new Date(from).toISOString(), new Date(to).toISOString()) as {
+            id: number; ts: string; type: string; level: string; userId: number | null; ref: string | null; data: string | null;
+        }[];
+    return rows;
+}
+
+export function readProviderTransitionBefore(from: number): {ts: string; type: string} | undefined {
+    return db.prepare("SELECT ts,type FROM bot_events WHERE type IN ('provider_down','provider_up') AND ts<? ORDER BY ts DESC,id DESC LIMIT 1")
+        .get(new Date(from).toISOString()) as {ts: string; type: string} | undefined;
+}
+
+export function readReminderCaps(afterId: number, now: number) {
+    return db.prepare("SELECT id,user_id AS userId,ref FROM bot_events WHERE type='reminder_cap' AND id>? AND ts<=? ORDER BY id")
+        .all(afterId, new Date(now).toISOString()) as {id: number; userId: number | null; ref: string | null}[];
+}
+
+export function readOwnerMessageCounts(from: Date, to: Date) {
+    return db.prepare("SELECT user_id AS userId,COUNT(*) AS count FROM message_history WHERE role='user' AND timestamp>=? AND timestamp<=? GROUP BY user_id ORDER BY user_id")
+        .all(from.toISOString(), to.toISOString()) as {userId: number; count: number}[];
+}
+
+export function readOwnerLuxmed(from: number, to: number) {
+    const monitorCounts = db.prepare('SELECT COUNT(*) AS total,COALESCE(SUM(active=1),0) AS active FROM luxmed_monitorings')
+        .get() as {total: number; active: number};
+    const accounts = (db.prepare('SELECT COUNT(*) AS count FROM luxmed_accounts').get() as CountRow).count;
+    const attempts = db.prepare('SELECT state,COUNT(*) AS count FROM luxmed_booking_attempts WHERE created_at>=? AND created_at<=? GROUP BY state ORDER BY state')
+        .all(from, to) as {state: string; count: number}[];
+    const hasUsage = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='luxmed_api_usage'").get();
+    const usage = hasUsage ? db.prepare('SELECT hour,SUM(calls) AS calls FROM luxmed_api_usage WHERE hour>=? AND hour<=? GROUP BY hour ORDER BY hour')
+        .all(new Date(from).toISOString().slice(0, 13), new Date(to).toISOString().slice(0, 13)) as {hour: string; calls: number}[] : null;
+    return {monitors: monitorCounts.active, accounts, hasConfiguration: accounts > 0 || monitorCounts.total > 0, attempts, usage};
 }

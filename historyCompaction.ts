@@ -158,7 +158,7 @@ export async function runHistoryCompaction(provider: AIProvider, model: string):
                     );
 
                     totalCompactions++;
-                    recordEvent('history_compaction', 'info', {userId: userData.userId, data: {outcome: 'done'}});
+                    recordEvent('history_compaction', 'info', {userId: userData.userId, data: {outcome: 'done', rowsCompacted: run.messages.length}});
                     console.log(`🗜️ User ${userData.userId}: compacted ${run.messages.length} messages (${dateRange}) → 1 summary`);
                 } catch (error) {
                     failed++;

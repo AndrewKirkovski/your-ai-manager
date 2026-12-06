@@ -1,6 +1,6 @@
 // Telegram dispatches slash commands separately from ordinary messages. Hold
 // ambiguous commands before either dispatch path can start a booking decision.
-const readOnlyCommands = new Set(['goal', 'cleargoal', 'tasks', 'routines', 'memory', 'stats', 'help', 'start', 'luxmed', 'dash', 'stop', 'resume']);
+const readOnlyCommands = new Set(['goal', 'cleargoal', 'tasks', 'routines', 'memory', 'stats', 'help', 'start', 'luxmed', 'dash', 'digest', 'stop', 'resume']);
 
 export function slashMessageNeedsAvailabilityHold(text: string): boolean {
     if (!text.startsWith('/')) return false;

@@ -1,10 +1,8 @@
 import {Router} from 'express';
-import {stat, statfs} from 'node:fs/promises';
-import path from 'node:path';
 import {getProviderHealth} from './providerHealth';
 import {luxmedHealthCheck} from './luxmedAdapter';
-import {getBotState, getDatabasePath, getPollingErrorCount, setProactiveSilence} from './userStore';
-import {getDashboardSpend, getDashboardReminders, getDashboardUsers, getDashboardHistory, getDashboardEvents} from './dashboardStore';
+import {getBotState, getPollingErrorCount, setProactiveSilence} from './userStore';
+import {getDashboardSpend, getDashboardReminders, getDashboardUsers, getDashboardHistory, getDashboardEvents, getDiskSpace, getDatabaseSize} from './dashboardStore';
 
 export type DashboardOptions = {now?: () => number; sidecarHealth?: () => Promise<boolean>};
 
@@ -17,23 +15,13 @@ export function createDashboardRouter(options: DashboardOptions = {}) {
         const started = Date.now();
         const reachable = await (options.sidecarHealth ?? luxmedHealthCheck)().catch(() => false);
         const latencyMs = Date.now() - started;
-        const filename = getDatabasePath();
-        const memory = filename === ':memory:' || filename === '';
         let disk: {freeBytes: number | null; totalBytes: number | null; error?: string} = {freeBytes: null, totalBytes: null};
-        let database: {bytes: number | null; error?: string} = {bytes: memory ? 0 : null};
+        let database: {bytes: number | null; error?: string} = {bytes: null};
         try {
-            const info = await statfs(memory ? process.cwd() : path.dirname(path.resolve(filename)));
-            disk = {freeBytes: info.bavail * info.bsize, totalBytes: info.blocks * info.bsize};
+            disk = await getDiskSpace();
         } catch { disk.error = 'Disk space unavailable'; }
-        if (!memory) {
-            try {
-                const main = await stat(filename);
-                let walBytes = 0;
-                try { walBytes = (await stat(`${filename}-wal`)).size; }
-                catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-                database.bytes = main.size + walBytes;
-            } catch { database.error = 'Database size unavailable'; }
-        }
+        try { database.bytes = await getDatabaseSize(); }
+        catch { database.error = 'Database size unavailable'; }
         const integrity = getBotState('database_quick_check');
         res.json({checkedAt, provider: getProviderHealth(), telegram: {
             lastUpdateAt: getBotState('telegram_last_update'), pollingErrorsLastHour: getPollingErrorCount(now()),

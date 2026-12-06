@@ -11,7 +11,7 @@ const { smartStore } = await import('../luxmedSmartStore.ts');
 const { createLuxmedMonitoring, saveLuxmedAccount } = await import('../userStore.ts');
 const { runLuxmedMonitoringCycle, initLuxmedMonitor } = await import('../luxmedMonitor.ts');
 const { smartBooking, SmartBookingCoordinator, smartDependencies, monitorRulesFingerprint } = await import('../luxmedSmartBooking.ts');
-const { luxmedGetReserved, luxmedCancellationReceipts, luxmedLogin, luxmedCancelVisit } = await import('../luxmedAdapter.ts');
+const { luxmedGetReserved, luxmedCancellationReceipts, luxmedLogin, luxmedCancelVisit, luxmedHealthCheck } = await import('../luxmedAdapter.ts');
 const { LuxmedUsage, usageEndpoint } = await import('../luxmedUsage.ts');
 const { luxmedStatus, luxmedStatusText } = await import('../luxmedStatus.ts');
 const { queueLuxmedCallback } = await import('../luxmedWebhook.ts');
@@ -59,6 +59,31 @@ async function ticks(hours: number) {
     while (clock < end) { await runLuxmedMonitoringCycle(); clock += 5000; }
 }
 function restore() { Date.now = realNow; globalThis.fetch = realFetch; }
+
+test('health checks keep their result and three-second timeout without recording API usage', async t => {
+    reset();
+    const timeouts: number[] = [];
+    t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+        timeouts.push(ms);
+        return new AbortController().signal;
+    });
+    t.mock.method(console, 'error', () => {});
+    let requests = 0;
+    globalThis.fetch = async (url, options) => {
+        requests++;
+        assert.equal(new URL(String(url)).pathname, '/api/v1/health');
+        assert.equal(options?.method, 'GET');
+        return new Response(JSON.stringify({success: true, data: 'ok'}));
+    };
+    try {
+        assert.equal(await luxmedHealthCheck(), true);
+        globalThis.fetch = async () => { requests++; throw new Error('fixture health failure'); };
+        assert.equal(await luxmedHealthCheck(), false);
+        assert.equal(requests, 2);
+        assert.deepEqual(timeouts, [3000, 3000]);
+        assert.equal((db.prepare('SELECT COUNT(*) AS n FROM luxmed_api_usage').get() as {n: number}).n, 0);
+    } finally { restore(); }
+});
 
 test('24 hours of idle five-second ticks make zero sidecar requests and still deliver the outbox', async () => {
     reset(); const calls = new Map<string, number[]>(); fakeSidecar(calls);

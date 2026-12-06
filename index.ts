@@ -10,6 +10,8 @@ import TelegramBot from 'node-telegram-bot-api';
 import { telegramBotOptions } from './telegramBotOptions';
 import { recordEvent, pruneEvents } from './eventLog';
 import { initOwnerAlerts, notifyOwner } from './ownerAlerts';
+import {runOwnerWatch} from './ownerWatch';
+import {handleDigestCommand, sendWeeklyDigest} from './weeklyDigest';
 import { proactiveBlock, handleMyChatMember } from './deliveryPolicy';
 import { noteInbound, proactiveSilence, setProactiveSilence } from './userStore';
 import { fireDueRoutine, migrateInactiveRoutineTasks, routineBaseInterval } from './routineSchedule';
@@ -326,8 +328,10 @@ const STICKER_LOOKUP_MODEL = process.env.STICKER_LOOKUP_MODEL || 'claude-haiku-4
 
 const bot = new TelegramBot(TELEGRAM_TOKEN, telegramBotOptions());
 initOwnerAlerts(bot);
+bot.on('callback_query', () => noteTelegramUpdate());
 initLuxmedMonitor(bot);
 bot.on('my_chat_member', update => {
+    noteTelegramUpdate();
     if (!isAllowedUser(update.from?.id)) return;
     void handleMyChatMember(update).catch(error => recordEvent('delivery_policy_failed', 'error', { data: String(error) }));
 });
@@ -699,6 +703,8 @@ cron.schedule('* * * * *', async () => {
 cron.schedule('0 3 * * *', () => pruneEvents(), { timezone: BOT_TZ });
 cron.schedule('30 4 * * *', () => runDatabaseQuickCheck(), { timezone: 'Europe/Warsaw' });
 cron.schedule('5 0 * * *', () => snapshotHistory(), { timezone: 'Europe/Warsaw' });
+cron.schedule('*/5 * * * *', () => runOwnerWatch(), { timezone: 'Europe/Warsaw' });
+cron.schedule('0 10 * * 0', () => sendWeeklyDigest(), { timezone: 'Europe/Warsaw' });
 cron.schedule('*/10 * * * *', () => probeProvider(provider), { timezone: BOT_TZ });
 
 // Compact history once per hour
@@ -1229,6 +1235,11 @@ bot.onText(/^\/dash(?:@\w+)?\s*$/, msg => {
     void handleDashCommand(bot, msg).catch(error => console.error('[dash] Login link failed:', error instanceof Error ? error.message : String(error)));
 });
 
+bot.onText(/^\/digest(?:@\w+)?\s*$/, async msg => {
+    try { await handleDigestCommand(bot, msg); }
+    catch (error) { recordEvent('digest_command_failed', 'error', {data: {error: error instanceof Error ? error.message : String(error)}}); }
+});
+
 bot.on('message', (msg) => {
     noteTelegramUpdate();
     const userId = msg.from?.id;
@@ -1370,6 +1381,7 @@ bot.on('message', (msg) => {
 });
 
 bot.on('edited_message', (msg) => {
+    noteTelegramUpdate();
     const userId = msg.from?.id;
     if (!userId || !isAllowedUser(userId)) return;
     if (!smartStore.hold(userId)) return;

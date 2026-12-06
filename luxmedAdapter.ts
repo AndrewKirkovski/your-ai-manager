@@ -231,7 +231,8 @@ async function requestSidecar<T>(method: string, path: string, body?: unknown): 
         failed = false;
         return result;
     } finally {
-        luxmedUsage.record(method, path, failed, Date.now() - started, started);
+        if (method !== 'GET' || path !== '/api/v1/health')
+            luxmedUsage.record(method, path, failed, Date.now() - started, started);
     }
 }
 async function performSidecarRequest<T>(method: string, path: string, body?: unknown): Promise<T> {

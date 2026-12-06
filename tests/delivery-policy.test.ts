@@ -83,7 +83,7 @@ test('message ingress clears reachability and unanswered pings before the slash 
 
 test('private my_chat_member kicked and member update reachability and group updates are ignored', async () => {
     await user(140);
-    const handler = callback('bot.on', 'my_chat_member', { isAllowedUser: (id: number) => id === 140, handleMyChatMember, recordEvent: () => {} });
+    const handler = callback('bot.on', 'my_chat_member', { isAllowedUser: (id: number) => id === 140, handleMyChatMember, noteTelegramUpdate: store.noteTelegramUpdate, recordEvent: () => {} });
     const update = (type: string, status: string) => ({ from: { id: 140 }, chat: { id: 140, type }, new_chat_member: { status } });
     handler(update('private', 'kicked'));
     await new Promise(resolve => setImmediate(resolve));
@@ -103,7 +103,7 @@ test('my_chat_member checks the sender and unknown users create no rows, events 
     initOwnerAlerts(bot);
     const before = db.prepare('SELECT * FROM bot_events ORDER BY id').all();
     const handler = callback('bot.on', 'my_chat_member', {
-        isAllowedUser: (id: number) => id === 143, handleMyChatMember, recordEvent: () => {},
+        isAllowedUser: (id: number) => id === 143, handleMyChatMember, noteTelegramUpdate: store.noteTelegramUpdate, recordEvent: () => {},
     });
     const update = (sender: number, chat: number) => ({from: {id: sender}, chat: {id: chat, type: 'private'}, new_chat_member: {status: 'kicked'}});
     try {

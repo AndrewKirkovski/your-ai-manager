@@ -32,7 +32,7 @@
   "scripts": {
     "start": "tsx index.ts",
     "typecheck": "tsc --noEmit",
-    "test:bot": "node --import tsx --test tests/telegram-polling.test.ts tests/ai-provider-errors.test.ts tests/history-fidelity.test.ts tests/history-compaction.test.ts tests/style-scan.test.ts tests/date-context.test.ts tests/reminder-schedule.test.ts tests/relative-dates.test.ts tests/ai-provider-thinking.test.ts tests/strip-system-tags.test.ts tests/delivery-policy.test.ts tests/bot-events.test.ts tests/provider-outage.test.ts tests/token-usage.test.ts tests/routine-lifecycle.test.ts tests/silence.test.ts tests/routine-backoff.test.ts tests/web-auth.test.ts tests/dashboard-spend.test.ts tests/dashboard-api.test.ts",
+    "test:bot": "node --import tsx --test tests/telegram-polling.test.ts tests/ai-provider-errors.test.ts tests/history-fidelity.test.ts tests/history-compaction.test.ts tests/style-scan.test.ts tests/date-context.test.ts tests/reminder-schedule.test.ts tests/relative-dates.test.ts tests/ai-provider-thinking.test.ts tests/strip-system-tags.test.ts tests/delivery-policy.test.ts tests/bot-events.test.ts tests/provider-outage.test.ts tests/token-usage.test.ts tests/routine-lifecycle.test.ts tests/silence.test.ts tests/routine-backoff.test.ts tests/web-auth.test.ts tests/dashboard-spend.test.ts tests/dashboard-api.test.ts tests/owner-watch.test.ts tests/weekly-digest.test.ts",
     "test:luxmed": "node --import tsx --test tests/luxmed-smart.test.ts tests/luxmed-defender.test.ts tests/luxmed-rollback.test.ts tests/luxmed-ingress.test.ts tests/luxmed-travel-cooldown.test.ts tests/release-version.test.ts tests/luxmed-operations.test.ts"
   },
   "devDependencies": {
