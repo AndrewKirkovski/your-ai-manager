@@ -7,6 +7,7 @@ import { providerStreetMatches, providerCityMatches, resolveStreetAddress } from
 import { LuxmedApiError, luxmedCapabilities, luxmedGetReserved, luxmedGetDoctors, luxmedGetCities, luxmedGetServices, luxmedGetMonitorings, luxmedBookSlot, luxmedBookingAttempt, luxmedAcknowledgeBookingAttempt, luxmedLegacyBookingBarrier, luxmedAcknowledgeLegacyBooking, luxmedCancellationReceipts, luxmedAcknowledgeMovedVisit, type BookingOutcome, type BookingReservationFact, type LuxmedTerm, type LuxmedEvent } from './luxmedAdapter';
 import { providerIdentityFingerprint, selectedDoctorNames, uniqueCityName, uniqueServiceName } from './luxmedProviderIdentity';
 import { rowToMonitoringConfig, type LuxmedMonitoringConfig } from './userStore';
+import { notifyOwner } from './ownerAlerts';
 
 export const smartDependencies = {
     capabilities: luxmedCapabilities, reserved: luxmedGetReserved, doctors: luxmedGetDoctors, cities: luxmedGetCities, services: luxmedGetServices, monitorings: luxmedGetMonitorings,
@@ -123,13 +124,8 @@ export class SmartBookingCoordinator {
     private cityNames = new Map<string, { expires: number; name: string }>();
     private legacyMonitorCache = new Map<number, { expires: number; active: boolean }>();
     private legacyResolutions = new Map<number, Promise<string | null>>();
-    private legacyCapability: { expires: number; version: 0 | 1 | 2 } | null = null;
-    private cancellationCapability: { expires: number; value: boolean } | null = null;
-    private attemptAckCapability: { expires: number; value: boolean } | null = null;
     private legacySweepCursor = 0;
-    private lastLegacySweep = new Map<number, number>();
     private resolving = new Map<string, Promise<void>>();
-    private capability: { expires: number; value: boolean } | null = null;
     private sweepRunning = false;
     private lastTravelReview = new Map<string, number>();
     private reviewedReservationRevisions = new Map<string, string>();
@@ -187,12 +183,9 @@ export class SmartBookingCoordinator {
     async readiness(force = false): Promise<string | null> {
         const timezoneIssue = smartBookingTimezoneIssue(BOOKING_ZONE); if (timezoneIssue) return timezoneIssue;
         const config = this.configured(); if (config) return config;
-        if (force || !this.capability || this.capability.expires < Date.now()) {
-            const caps = await this.api.capabilities();
-            this.capability = { expires: Date.now() + 60000, value: caps.includes('smart-booking-v1') && caps.includes('reservation-end-times-v1') && caps.includes('smart-booking-attempts-v3') && caps.includes('smart-booking-attempts-v4') && caps.includes('smart-booking-lockterm-review-v1') && caps.includes('monitor-quiesce-v1') && caps.includes('reservation-range-complete-v1') && caps.includes('legacy-monitor-fence-v1') && caps.includes('legacy-booking-barrier-v2') && caps.includes('smart-booking-enrollment-fence-v2') && caps.includes('smart-booking-identity-fence-v1') && caps.includes('cancellation-receipts-v3') };
-            this.legacyCapability = { expires: Date.now() + 60000, version: caps.includes('legacy-booking-barrier-v2') ? 2 : caps.includes('legacy-booking-barrier-v1') ? 1 : 0 };
-        }
-        return this.capability.value ? null : 'Waiting for the sidecar smart booking update.';
+        const caps = await this.api.capabilities();
+        const ready = caps.includes('smart-booking-v1') && caps.includes('reservation-end-times-v1') && caps.includes('smart-booking-attempts-v3') && caps.includes('smart-booking-attempts-v4') && caps.includes('smart-booking-lockterm-review-v1') && caps.includes('monitor-quiesce-v1') && caps.includes('reservation-range-complete-v1') && caps.includes('legacy-monitor-fence-v1') && caps.includes('legacy-booking-barrier-v2') && caps.includes('smart-booking-enrollment-fence-v2') && caps.includes('smart-booking-identity-fence-v1') && caps.includes('cancellation-receipts-v3');
+        return ready ? null : 'Waiting for the sidecar smart booking update.';
     }
     async legacyMonitorIssue(accountId: number): Promise<string | null> {
         let cached = this.legacyMonitorCache.get(accountId);
@@ -211,7 +204,10 @@ export class SmartBookingCoordinator {
             if (receipt.accountId !== accountId || !Number.isSafeInteger(receipt.reservationId) || receipt.reservationId <= 0
                 || !Number.isSafeInteger(receipt.startAt) || receipt.startAt <= 0
                 || !['pending', 'confirmed', 'verified_still_reserved', 'verified_moved'].includes(receipt.state)) throw new Error('Sidecar cancellation receipt is invalid.');
-            if (receipt.state === 'pending') pending = true;
+            if (receipt.state === 'pending') {
+                pending = true;
+                this.store.cancellationReview(accountId, receipt.reservationId, receipt.startAt, true);
+            }
             else if (!Number.isSafeInteger(receipt.reviewedAt) || receipt.reviewedAt! <= 0 || !receipt.reviewedBy?.trim() || !receipt.reviewReason?.trim())
                 throw new Error('Reviewed cancellation has no audit details.');
             else if (receipt.state === 'confirmed' && receipt.reviewAction === 'confirmed_cancelled'
@@ -253,6 +249,17 @@ export class SmartBookingCoordinator {
                     }
                 }
             } else throw new Error('Cancellation review does not match the receipt state.');
+            if (receipt.state !== 'pending') this.store.cancellationReview(accountId, receipt.reservationId, receipt.startAt, false);
+        }
+        const reviews = this.store.db.prepare('SELECT reservation_id,start_at,opened_at FROM luxmed_cancellation_reviews WHERE account_id=?')
+            .all(accountId) as { reservation_id: number; start_at: number; opened_at: number }[];
+        for (const review of reviews) {
+            if (Date.now() - review.opened_at >= 86400000 && !receipts.some(receipt =>
+                receipt.reservationId === review.reservation_id && receipt.startAt === review.start_at)) {
+                this.store.cancellationReview(accountId, review.reservation_id, review.start_at, false);
+                await notifyOwner(`luxmed_cancellation:${accountId}:${review.reservation_id}:${review.start_at}`,
+                    `LuxMed: аккаунт ${accountId}, бронь ${review.reservation_id}, начало ${new Date(review.start_at).toISOString()}. Через 24 часа нет квитанции отмены. Проверь визит вручную.`, 0);
+            } else pending = true;
         }
         return pending ? 'An earlier LuxMed cancellation outcome needs verification. Smart booking is on hold.' : null;
     }
@@ -264,18 +271,15 @@ export class SmartBookingCoordinator {
         return job;
     }
     private async checkLegacyBarrier(accountId: number): Promise<string | null> {
-        if (!this.legacyCapability || this.legacyCapability.expires < Date.now()) {
-            const capabilities = await this.api.capabilities();
-            this.legacyCapability = { expires: Date.now() + 60000,
-                version: capabilities.includes('legacy-booking-barrier-v2') ? 2 : capabilities.includes('legacy-booking-barrier-v1') ? 1 : 0 };
-        }
-        if (!this.legacyCapability.version) return 'Waiting for the sidecar legacy booking barrier update.';
+        const capabilities = await this.api.capabilities();
+        const version = capabilities.includes('legacy-booking-barrier-v2') ? 2 : capabilities.includes('legacy-booking-barrier-v1') ? 1 : 0;
+        if (!version) return 'Waiting for the sidecar legacy booking barrier update.';
         for (let checked = 0; checked < 20; checked++) {
             const barrier = await this.api.legacyBarrier(accountId);
             if (barrier.state === 'clear') return null;
             if (barrier.state !== 'succeeded' || !Number.isSafeInteger(barrier.reservationId) || barrier.reservationId! <= 0
                 || !Number.isSafeInteger(barrier.start) || barrier.start! <= 0
-                || (this.legacyCapability.version >= 2 && !barrier.id)) {
+                || (version >= 2 && !barrier.id)) {
                 return 'An earlier LuxMed booking outcome needs verification. Smart booking is on hold.';
             }
             if (this.store.wasCancelled(accountId, barrier.reservationId!, barrier.start!)) {
@@ -295,20 +299,14 @@ export class SmartBookingCoordinator {
         return 'Several earlier LuxMed bookings need verification before smart booking can continue.';
     }
     private async reconcileLegacyBarriers(): Promise<void> {
-        if (!this.legacyCapability || this.legacyCapability.expires < Date.now()) {
-            const capabilities = await this.api.capabilities();
-            this.legacyCapability = { expires: Date.now() + 60000,
-                version: capabilities.includes('legacy-booking-barrier-v2') ? 2 : capabilities.includes('legacy-booking-barrier-v1') ? 1 : 0 };
-        }
-        if (!this.legacyCapability.version) return;
-        const accounts = this.store.db.prepare('SELECT DISTINCT account_id FROM luxmed_accounts ORDER BY account_id')
-            .all() as { account_id: number }[];
+        const capabilities = await this.api.capabilities();
+        if (!capabilities.includes('legacy-booking-barrier-v2') && !capabilities.includes('legacy-booking-barrier-v1')) return;
+        const accounts = this.store.workAccounts().map(account_id => ({ account_id }));
         if (!accounts.length) return;
         const count = Math.min(accounts.length, 5);
         for (let i = 0; i < count; i++) {
             const accountId = accounts[(this.legacySweepCursor + i) % accounts.length].account_id;
-            if (this.accounts.has(accountId) || Date.now() - (this.lastLegacySweep.get(accountId) || 0) < 60000) continue;
-            this.lastLegacySweep.set(accountId, Date.now());
+            if (this.accounts.has(accountId) || !this.store.pollDue(accountId, 'barrier', 30 * 60000)) continue;
             try { await this.resolveLegacyBarrier(accountId); }
             catch { console.warn('[LuxMed smart] Legacy booking barrier review deferred', { accountId }); }
         }
@@ -360,7 +358,7 @@ export class SmartBookingCoordinator {
     async refreshActiveReservations(configs: LuxmedMonitoringConfig[]): Promise<void> {
         const coverageByAccount = new Map<number, ReservationCoverage>();
         for (const config of configs) {
-            if (this.store.enrollment(config.id)?.state !== 'active' || !this.activeAccount(config.userId, config.accountId)) continue;
+            if (!['active','waiting'].includes(this.store.enrollment(config.id)?.state || '') || !this.activeAccount(config.userId, config.accountId)) continue;
             let coverage: ReservationCoverage;
             try { coverage = monitorReservationCoverage(config); }
             catch { console.warn('[LuxMed smart] Invalid monitor reservation range', { monitorId: config.id }); continue; }
@@ -370,16 +368,15 @@ export class SmartBookingCoordinator {
         }
         await Promise.all([...coverageByAccount].map(async ([accountId, coverage]) => {
             const now = Date.now();
-            if (snapshotUsable(this.store.snapshot(accountId), coverage.from, coverage.to, now, 50000)
+            if (snapshotUsable(this.store.snapshot(accountId), coverage.from, coverage.to, now, 600000)
                 || now < (this.backgroundReservationNextAttempt.get(accountId) ?? 0)) return;
-            this.backgroundReservationNextAttempt.set(accountId, now + 10000);
+            this.backgroundReservationNextAttempt.set(accountId, now + 600000);
             try {
-                await this.refreshReservations(accountId, coverage, false, 50000);
-                this.backgroundReservationNextAttempt.delete(accountId);
+                await this.refreshReservations(accountId, coverage, false, 600000);
             } catch (error) {
                 const retryAfter = error instanceof LuxmedApiError && Number.isFinite(error.retryAfterMs)
                     ? error.retryAfterMs! : 0;
-                this.backgroundReservationNextAttempt.set(accountId, Date.now() + Math.max(10000, retryAfter));
+                this.backgroundReservationNextAttempt.set(accountId, Date.now() + Math.max(600000, retryAfter));
                 console.warn('[LuxMed smart] Background reservation refresh deferred', { accountId });
             }
         }));
@@ -603,6 +600,7 @@ export class SmartBookingCoordinator {
         try {
             if (this.store.pending(config.userId).length) return { state: 'waiting', message: 'Checking the outcome of a previous booking.' };
             const readiness = await this.readiness(); if (readiness) return { state: 'waiting', message: readiness };
+            if (!terms.length) return { state: 'waiting', message: 'Подходящих слотов LuxMed пока нет.' };
             const cancellationIssue = await this.syncCancellationReceipts(config.accountId);
             if (cancellationIssue) return { state: 'waiting', message: cancellationIssue };
             const legacyBarrier = await this.resolveLegacyBarrier(config.accountId);
@@ -763,15 +761,10 @@ export class SmartBookingCoordinator {
                         monitorId: config.id, bookingMs: Date.now() - submissionStarted,
                         errorCode: error instanceof LuxmedApiError ? error.code : 'UNKNOWN'
                     });
-                    if (error instanceof LuxmedApiError && error.status === 404) {
-                        this.capability = null;
-                        // A response status after dispatch cannot prove the
-                        // booking request was never submitted upstream.
-                    }
                     if (error instanceof LuxmedApiError && ['BOOKING_GUARD_CHANGED', 'ACCOUNT_BACKOFF', 'SIDECAR_PRE_DISPATCH'].includes(error.code)) {
                         this.store.outcome(attempt.id, 'failed'); return { state: 'waiting', message: error.message };
                     }
-                    // A network error does not establish that booking failed.
+                    // A network error or missing route after dispatch cannot prove that booking failed.
                 }
                 this.store.outcome(attempt.id, 'unknown');
                 this.store.notify(`unknown:${attempt.id}`, config.userId, 'не понял, прошла ли запись в LuxMed. проверяю брони, прежде чем пробовать ещё раз.');
@@ -810,26 +803,29 @@ export class SmartBookingCoordinator {
     async reconcile(): Promise<void> {
         if (this.sweepRunning) return; this.sweepRunning = true;
         try {
+            await this.reviewBookedJourneys();
+            if (!this.store.workAccounts().length) return;
+            let attemptAcknowledgement = false;
             try {
-                if (!this.cancellationCapability || this.cancellationCapability.expires < Date.now()
-                    || !this.attemptAckCapability || this.attemptAckCapability.expires < Date.now()) {
-                    const capabilities = await this.api.capabilities();
-                    this.cancellationCapability = { expires: Date.now() + 60000, value: capabilities.includes('cancellation-receipts-v3') };
-                    this.attemptAckCapability = { expires: Date.now() + 60000, value: capabilities.includes('smart-booking-attempts-v3') };
-                }
-                if (this.cancellationCapability.value) {
-                    const accounts = this.store.db.prepare('SELECT DISTINCT account_id FROM luxmed_accounts ORDER BY account_id')
-                        .all() as { account_id: number }[];
-                    for (const account of accounts) await this.syncCancellationReceipts(account.account_id);
+                const capabilities = await this.api.capabilities();
+                attemptAcknowledgement = capabilities.includes('smart-booking-attempts-v3');
+                if (capabilities.includes('cancellation-receipts-v3')) {
+                    for (const accountId of this.store.workAccounts()) {
+                        if (this.accounts.has(accountId) || !this.store.pollDue(accountId, 'receipts', 15 * 60000)) continue;
+                        try { await this.syncCancellationReceipts(accountId); }
+                        catch { console.warn('[LuxMed smart] Cancellation receipt review deferred', { accountId }); }
+                    }
                 }
             } catch { console.warn('[LuxMed smart] Cancellation receipt review deferred'); }
-            if (this.attemptAckCapability?.value) {
+            if (attemptAcknowledgement) {
                 for (const attempt of this.store.unacknowledged()) {
                     if (attempt.reservation_id)
                         await this.acknowledgeCompletedAttempt(attempt.id, attempt.account_id, attempt.reservation_id);
                 }
             }
             for (const attempt of this.store.pending()) {
+                if (!this.store.attemptDue(attempt)) continue;
+                this.store.deferAttempt(attempt.id);
                 try {
                     const outcome = await this.api.attempt(attempt.account_id, attempt.id).catch(error => {
                         if (error instanceof LuxmedApiError && error.status === 404) return { state: 'unknown' } as BookingOutcome;
@@ -854,7 +850,6 @@ export class SmartBookingCoordinator {
             }
             try { await this.reconcileLegacyBarriers(); }
             catch { console.warn('[LuxMed smart] Legacy booking barrier review deferred'); }
-            await this.reviewBookedJourneys();
         } finally { this.sweepRunning = false; }
     }
     private async reviewBookedJourneys(): Promise<void> {

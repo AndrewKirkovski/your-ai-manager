@@ -1,4 +1,25 @@
 export const SMART_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS luxmed_api_usage (
+    hour TEXT NOT NULL, endpoint TEXT NOT NULL, account_id INTEGER NOT NULL,
+    calls INTEGER NOT NULL, errors INTEGER NOT NULL, total_ms INTEGER NOT NULL,
+    PRIMARY KEY(hour, endpoint, account_id)
+);
+CREATE TABLE IF NOT EXISTS luxmed_account_health (
+    account_id INTEGER PRIMARY KEY, state TEXT NOT NULL, last_ok_at TEXT,
+    last_error_at TEXT, last_error TEXT, failures INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS luxmed_poll_budget (
+    account_id INTEGER NOT NULL, operation TEXT NOT NULL, next_at INTEGER NOT NULL,
+    PRIMARY KEY(account_id, operation)
+);
+CREATE TABLE IF NOT EXISTS luxmed_attempt_retries (
+    attempt_id TEXT PRIMARY KEY, retries INTEGER NOT NULL, next_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS luxmed_cancellation_reviews (
+    account_id INTEGER NOT NULL, reservation_id INTEGER NOT NULL,
+    start_at INTEGER NOT NULL, opened_at INTEGER NOT NULL,
+    PRIMARY KEY(account_id, reservation_id, start_at)
+);
 CREATE TABLE IF NOT EXISTS luxmed_availability (
     user_id INTEGER PRIMARY KEY REFERENCES users(user_id), revision INTEGER NOT NULL,
     policy TEXT NOT NULL, state TEXT NOT NULL, hold_token TEXT,

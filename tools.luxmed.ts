@@ -13,7 +13,7 @@ import { geocode, getDistanceMatrix, isGoogleMapsConfigured } from './googleMaps
 import {
     getLuxmedAccountId, saveLuxmedAccount, getLuxmedPreferences, saveLuxmedPreferences,
     LuxmedPreferences, generateShortId,
-    createLuxmedMonitoring, getActiveLuxmedMonitoringsByUser, deactivateLuxmedMonitoring,
+    createLuxmedMonitoring, getActiveLuxmedMonitoringsByUser,
     getUserAddress, saveUserAddress, getLuxmedClinicByName, saveLuxmedClinic,
 } from './userStore';
 
@@ -629,7 +629,9 @@ export const LuxmedStopMonitoring: Tool = {
         required: ['monitoring_id'],
     },
     execute: async (args: { userId: number; monitoring_id: string }) => {
-        if (!deactivateLuxmedMonitoring(args.monitoring_id, args.userId)) {
+        const monitor = smartStore.db.prepare('SELECT id FROM luxmed_monitorings WHERE id=? AND user_id=? AND active=1')
+            .get(args.monitoring_id, args.userId);
+        if (!monitor || !smartStore.endMonitor(args.monitoring_id, 'stopped', `LuxMed: мониторинг ${args.monitoring_id} остановлен.`)) {
             return { success: false, message: `Active monitoring ${args.monitoring_id} was not found.` };
         }
         return { success: true, message: `Monitoring ${args.monitoring_id} stopped.` };

@@ -6,6 +6,8 @@
 import { createHmac } from 'node:crypto';
 import { DateTime } from 'luxon';
 import { luxmedAccountQueue } from './luxmedAccountQueue';
+import { luxmedUsage, usageEndpoint } from './luxmedUsage';
+import { smartStore } from './luxmedSmartStore';
 
 const SIDECAR_URL = process.env.LUXMED_SIDECAR_URL || 'http://localhost:8080';
 // Watchtower retains the old container environment. Both containers already
@@ -34,6 +36,11 @@ export class LuxmedApiError extends Error {
         this.code = code;
         this.status = status;
     }
+}
+
+export function isLuxmedAuthFailure(error: unknown): boolean {
+    return error instanceof LuxmedApiError && (error.status === 401 || error.status === 403
+        || /AUTH|LOGIN|SESSION_EXPIRED/.test(error.code) || /invalid login|password|unauthori|session.*expir/i.test(error.message));
 }
 
 interface LoginResult {
@@ -180,7 +187,7 @@ async function sidecarRequest<T>(method: string, path: string, body?: unknown, g
         if(guard&&!guard())throw new LuxmedApiError('Availability changed before submission','BOOKING_GUARD_CHANGED');
         const backoff=accountId ? accountBackoff.get(accountId) : undefined;
         const bookingBackoff=accountId ? bookingOutcomeBackoff.get(accountId) : undefined;
-        const upstream=!!accountId&&(bookingSubmission||!path.includes('/booking-attempts/'));
+        const upstream=!!accountId&&(bookingSubmission || /\/(?:terms\/search|visits\/reserved(?:\/verified)?|visits\/\d+|login)(?:\?|$)/.test(path));
         if((bookingSubmission||path.endsWith('/terms/search'))&&bookingBackoff&&bookingBackoff.until>Date.now()) {
             const error=new LuxmedApiError('LuxMed booking is waiting after a pre-submit failure','ACCOUNT_BACKOFF',429);
             error.retryAfterMs=bookingBackoff.until-Date.now();throw error;
@@ -191,7 +198,10 @@ async function sidecarRequest<T>(method: string, path: string, body?: unknown, g
         }
         try {
             const result=await requestSidecar<T>(method,path,body);
-            if(upstream)accountBackoff.delete(accountId!);
+            if(upstream) {
+                accountBackoff.delete(accountId!);
+                smartStore.portalHealth(Number(accountId));
+            }
             if (bookingSubmission && accountId) {
                 const outcome = result as { state?: unknown; errorCode?: unknown };
                 if (outcome?.state === 'failed' && outcome.errorCode === 'BOOKING_NOT_SUBMITTED') {
@@ -203,6 +213,7 @@ async function sidecarRequest<T>(method: string, path: string, body?: unknown, g
             return result;
         }catch(error) {
             if(upstream&&error instanceof LuxmedApiError) {
+                smartStore.portalHealth(Number(accountId), error.code, isLuxmedAuthFailure(error));
                 const failures=(backoff?.failures||0)+1;
                 const retry=error.retryAfterMs ?? (error.status===429||failures>=2 ? Math.min(600000,30000*2**Math.min(failures-1,5)) : 0);
                 accountBackoff.set(accountId!,{until:Date.now()+retry,failures});
@@ -213,9 +224,20 @@ async function sidecarRequest<T>(method: string, path: string, body?: unknown, g
     return accountId ? luxmedAccountQueue.run(Number(accountId),bookingSubmission?10:path.includes('visits/reserved')?5:0,run) : run();
 }
 async function requestSidecar<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const started = Date.now();
+    let failed = true;
+    try {
+        const result = await performSidecarRequest<T>(method, path, body);
+        failed = false;
+        return result;
+    } finally {
+        luxmedUsage.record(method, path, failed, Date.now() - started, started);
+    }
+}
+async function performSidecarRequest<T>(method: string, path: string, body?: unknown): Promise<T> {
     const url = `${SIDECAR_URL}${path}`;
     const start = Date.now();
-    console.log(`[LuxMed API] ${method} ${path}`);
+    const endpoint = usageEndpoint(method, path);
 
     const options: RequestInit = {
         method,
@@ -235,14 +257,14 @@ async function requestSidecar<T>(method: string, path: string, body?: unknown): 
     } catch (err) {
         const elapsed = Date.now() - start;
         if (failedBeforeSidecarDispatch(err)) {
-            console.error(`[LuxMed API] ${method} ${path} CONNECT FAILED before dispatch after ${elapsed}ms`);
+            console.error(`[LuxMed API] ${endpoint} CONNECT FAILED before dispatch after ${elapsed}ms`);
             throw new LuxmedApiError('LuxMed sidecar could not be reached before submission', 'SIDECAR_PRE_DISPATCH');
         }
         if (err instanceof Error && err.name === 'TimeoutError') {
-            console.error(`[LuxMed API] ${method} ${path} TIMEOUT after ${elapsed}ms`);
+            console.error(`[LuxMed API] ${endpoint} TIMEOUT after ${elapsed}ms`);
             throw new LuxmedApiError('LuxMed service timeout — try again later', 'SIDECAR_TIMEOUT');
         }
-        console.error(`[LuxMed API] ${method} ${path} CONNECT FAILED after ${elapsed}ms`);
+        console.error(`[LuxMed API] ${endpoint} CONNECT FAILED after ${elapsed}ms`);
         throw new LuxmedApiError('LuxMed service unavailable — is the sidecar running?', 'SIDECAR_UNAVAILABLE');
     }
 
@@ -251,7 +273,7 @@ async function requestSidecar<T>(method: string, path: string, body?: unknown): 
         result = await response.json() as ApiResponse<T>;
     } catch {
         const elapsed = Date.now() - start;
-        console.error(`[LuxMed API] ${method} ${path} ${response.status} non-JSON (${elapsed}ms)`);
+        console.error(`[LuxMed API] ${endpoint} ${response.status} non-JSON (${elapsed}ms)`);
         const error=new LuxmedApiError(`LuxMed API error (${response.status}): non-JSON response`, 'SIDECAR_INVALID_RESPONSE', response.status);
         error.retryAfterMs=parseLuxmedRetryAfter(response.headers.get('Retry-After'));
         throw error;
@@ -265,20 +287,29 @@ async function requestSidecar<T>(method: string, path: string, body?: unknown): 
         const code = responseCode || (/klient.*(nieaktual|nieobsług)|client.*(outdated|unsupported)/.test(normalizedError)
             ? 'CLIENT_OUTDATED'
             : undefined);
-        console.error(`[LuxMed API] ${method} ${path} FAILED (${elapsed}ms): ${error}`);
+        console.error(`[LuxMed API] ${endpoint} FAILED status=${response.status} (${elapsed}ms)`);
         const apiError = new LuxmedApiError(error || `LuxMed API error (${response.status})`, code || 'LUXMED_API_ERROR', response.status);
         apiError.retryAfterMs = parseLuxmedRetryAfter(response.headers.get('Retry-After'));
         throw apiError;
     }
 
-    console.log(`[LuxMed API] ${method} ${path} OK (${elapsed}ms)`);
     return result.data as T;
 }
 
 // === Authentication ===
 
 export async function luxmedLogin(username: string, password: string, chatId: string): Promise<LoginResult> {
-    return sidecarRequest<LoginResult>('POST', '/api/v1/login', { username, password, chatId });
+    try {
+        const result = await sidecarRequest<LoginResult>('POST', '/api/v1/login', { username, password, chatId });
+        accountBackoff.delete(String(result.accountId));
+        smartStore.portalHealth(result.accountId);
+        return result;
+    } catch (error) {
+        const account = smartStore.db.prepare('SELECT account_id FROM luxmed_accounts WHERE user_id=?').get(Number(chatId)) as
+            { account_id: number } | undefined;
+        if (account && error instanceof LuxmedApiError) smartStore.portalHealth(account.account_id, error.code, isLuxmedAuthFailure(error));
+        throw error;
+    }
 }
 
 // === Dictionaries ===
@@ -310,7 +341,7 @@ export async function luxmedSearchSlots(accountId: number, params: {
     dateTo: string;
     timeFrom: string;
     timeTo: string;
-}): Promise<LuxmedTerm[]> {
+}, searchWindow?: (window: typeof params) => Promise<LuxmedTerm[]>): Promise<LuxmedTerm[]> {
     const normalizedParams = {
         ...params,
         dateFrom: normalizeSearchDate(params.dateFrom),
@@ -319,7 +350,8 @@ export async function luxmedSearchSlots(accountId: number, params: {
     const from = parseSearchDate(normalizedParams.dateFrom);
     const to = parseSearchDate(normalizedParams.dateTo);
     if (!from || !to || to <= from || to - from <= SEARCH_WINDOW_MS) {
-        return sidecarRequest<LuxmedTerm[]>('POST', `/api/v1/accounts/${accountId}/terms/search`, normalizedParams);
+        return searchWindow ? searchWindow(normalizedParams)
+            : sidecarRequest<LuxmedTerm[]>('POST', `/api/v1/accounts/${accountId}/terms/search`, normalizedParams);
     }
 
     const results: LuxmedTerm[] = [];
@@ -331,7 +363,8 @@ export async function luxmedSearchSlots(accountId: number, params: {
             dateFrom: formatSearchDate(cursor),
             dateTo: formatSearchDate(windowEnd),
         };
-        const windowTerms = await sidecarRequest<LuxmedTerm[]>('POST', `/api/v1/accounts/${accountId}/terms/search`, windowParams);
+        const windowTerms = await (searchWindow ? searchWindow(windowParams)
+            : sidecarRequest<LuxmedTerm[]>('POST', `/api/v1/accounts/${accountId}/terms/search`, windowParams));
         results.push(...windowTerms);
         cursor = windowEnd + 1000;
     }
@@ -415,7 +448,16 @@ export async function luxmedBookSlot(accountId: number, term: LuxmedTerm, cityId
 }
 
 export interface BookingOutcome { state: 'pending' | 'unknown' | 'succeeded' | 'failed' | 'blocked' | 'not_found'; reservationId?: number; errorCode?: string; }
-export function luxmedCapabilities(): Promise<string[]> { return sidecarRequest('GET', '/api/v1/capabilities'); }
+let capabilitiesCache: { expires: number; value: Promise<string[]> } | null = null;
+export function luxmedCapabilities(): Promise<string[]> {
+    if (!capabilitiesCache || capabilitiesCache.expires <= Date.now()) {
+        const value = sidecarRequest<string[]>('GET', '/api/v1/capabilities');
+        const cached = { expires: Date.now() + 600000, value };
+        capabilitiesCache = cached;
+        void value.catch(() => { if (capabilitiesCache === cached) capabilitiesCache = null; });
+    }
+    return capabilitiesCache.value;
+}
 export function luxmedBookingAttempt(accountId: number, attemptId: string): Promise<BookingOutcome> {
     return sidecarRequest('GET', `/api/v1/accounts/${accountId}/booking-attempts/${encodeURIComponent(attemptId)}`);
 }
@@ -459,7 +501,15 @@ export async function luxmedGetHistory(accountId: number): Promise<LuxmedEvent[]
 
 export async function luxmedCancelVisit(accountId: number, reservationId: number, expectedStartAt: number): Promise<void> {
     if (!Number.isSafeInteger(expectedStartAt) || expectedStartAt <= 0) throw new Error('Invalid expected reservation start.');
-    await sidecarRequest('DELETE', `/api/v1/accounts/${accountId}/visits/${reservationId}?expectedStartAt=${expectedStartAt}`);
+    smartStore.cancellationReview(accountId, reservationId, expectedStartAt, true);
+    try {
+        await sidecarRequest('DELETE', `/api/v1/accounts/${accountId}/visits/${reservationId}?expectedStartAt=${expectedStartAt}`);
+    } catch (error) {
+        if (error instanceof LuxmedApiError && (error.code === 'SIDECAR_PRE_DISPATCH'
+            || (error.status !== undefined && error.status >= 400 && error.status < 500)))
+            smartStore.cancellationReview(accountId, reservationId, expectedStartAt, false);
+        throw error;
+    }
 }
 
 export async function luxmedCancellationReceipts(accountId: number): Promise<LuxmedCancellationReceipt[]> {

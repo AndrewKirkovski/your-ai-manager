@@ -1,0 +1,489 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { Request, Response as ExpressResponse } from 'express';
+import type { LuxmedCancellationReceipt } from '../luxmedAdapter.ts';
+import { evaluateSlot, zonedTime, type AvailabilityPolicy, type Slot } from '../luxmedAvailability.ts';
+import { applyColumnMigrations } from '../schema.ts';
+
+process.env.DB_PATH = ':memory:';
+const db = (await import('../database.ts')).default;
+const { smartStore } = await import('../luxmedSmartStore.ts');
+const { createLuxmedMonitoring, saveLuxmedAccount } = await import('../userStore.ts');
+const { runLuxmedMonitoringCycle, initLuxmedMonitor } = await import('../luxmedMonitor.ts');
+const { smartBooking, SmartBookingCoordinator, smartDependencies, monitorRulesFingerprint } = await import('../luxmedSmartBooking.ts');
+const { luxmedGetReserved, luxmedCancellationReceipts, luxmedLogin, luxmedCancelVisit } = await import('../luxmedAdapter.ts');
+const { LuxmedUsage, usageEndpoint } = await import('../luxmedUsage.ts');
+const { luxmedStatus, luxmedStatusText } = await import('../luxmedStatus.ts');
+const { queueLuxmedCallback } = await import('../luxmedWebhook.ts');
+const { initOwnerAlerts } = await import('../ownerAlerts.ts');
+const { slashMessageNeedsIngressHold } = await import('../luxmedAvailabilityIngress.ts');
+const realNow = Date.now;
+const realFetch = globalThis.fetch;
+let clock = Date.UTC(2027, 0, 1);
+
+function reset() {
+    db.pragma('foreign_keys=OFF');
+    for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'luxmed_%'").all() as { name: string }[])
+        db.prepare(`DELETE FROM ${name}`).run();
+    db.prepare('DELETE FROM bot_state').run();
+    db.pragma('foreign_keys=ON');
+    clock += 2 * 86400000;
+    Date.now = () => clock;
+}
+function monitor(id = 'test-monitor', userId = 1, accountId = 1, rangeDays = 6) {
+    db.prepare('INSERT OR IGNORE INTO users(user_id,chat_id) VALUES (?,?)').run(userId, userId);
+    saveLuxmedAccount(userId, accountId, 'fixture');
+    const config = createLuxmedMonitoring({ id, userId, accountId, serviceId: 6, serviceName: `Приём ${userId}`,
+        cityId: 1, cityName: 'Warszawa', clinicIds: null, doctorIds: null, englishOnly: false,
+        dateFrom: new Date(clock).toISOString().slice(0, 10), dateTo: new Date(clock + rangeDays * 86400000).toISOString().slice(0, 10),
+        timeFrom: '08:00', timeTo: '20:00', autobook: true, rebookIfExists: false });
+    smartStore.enroll(id, userId);
+    db.prepare("UPDATE luxmed_smart_monitors SET state='active',confirmed_fingerprint=? WHERE monitoring_id=?")
+        .run(monitorRulesFingerprint(config), id);
+    db.prepare(`INSERT OR REPLACE INTO luxmed_availability(user_id,revision,policy,state,updated_at)
+        VALUES (?,1,?,'confirmed',?)`).run(userId, JSON.stringify({}), clock);
+    return config;
+}
+const caps = ['smart-booking-attempts-v3', 'cancellation-receipts-v3', 'legacy-booking-barrier-v2'];
+function fakeSidecar(calls: Map<string, number[]>) {
+    globalThis.fetch = async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        const endpoint = usageEndpoint(init?.method || 'GET', path);
+        const times = calls.get(endpoint) || []; times.push(clock); calls.set(endpoint, times);
+        const data = path.endsWith('/capabilities') ? caps : path.endsWith('/legacy-booking-barrier') ? { state: 'clear' } : [];
+        return new Response(JSON.stringify({ success: true, data }));
+    };
+}
+async function ticks(hours: number) {
+    const end = clock + hours * 3600000;
+    while (clock < end) { await runLuxmedMonitoringCycle(); clock += 5000; }
+}
+function restore() { Date.now = realNow; globalThis.fetch = realFetch; }
+
+test('24 hours of idle five-second ticks make zero sidecar requests and still deliver the outbox', async () => {
+    reset(); const calls = new Map<string, number[]>(); fakeSidecar(calls);
+    let deliveries = 0;
+    initLuxmedMonitor({ sendMessage: async () => { deliveries++; return { message_id: 1 }; } } as any);
+    smartStore.notify('idle', 1, 'Тест');
+    try { await ticks(24); assert.equal(calls.size, 0); assert.equal(deliveries, 1); }
+    finally { restore(); }
+});
+
+test('an active monitor stays within search, reservation, receipt, barrier and capability budgets for 24 hours', async () => {
+    reset(); monitor();
+    const calls = new Map<string, number[]>(); fakeSidecar(calls);
+    const ready = smartBooking.readiness, log = console.log, random = Math.random;
+    smartBooking.readiness = async () => null; console.log = () => {}; Math.random = () => 0;
+    try {
+        await ticks(24);
+        for (const [endpoint, minGap, maximum] of [
+            ['POST /accounts/:id/terms/search', 600000, 144],
+            ['GET /accounts/:id/visits/reserved/verified', 600000, 144],
+            ['GET /accounts/:id/visits/cancellation-receipts', 900000, 96],
+            ['GET /accounts/:id/legacy-booking-barrier', 1800000, 48],
+            ['GET /capabilities', 600000, 144],
+        ] as const) {
+            const times = calls.get(endpoint) || [];
+            assert.ok(times.length > 0 && times.length <= maximum, `${endpoint}: ${times.length}`);
+            for (let i = 1; i < times.length; i++) assert.ok(times[i] - times[i - 1] >= minGap, endpoint);
+        }
+    } finally { smartBooking.readiness = ready; console.log = log; Math.random = random; restore(); }
+});
+
+test('long date ranges and two monitors share at most one HTTP search per account every two minutes', async () => {
+    reset(); monitor('long-a', 2, 2, 33); monitor('long-b', 2, 2, 33);
+    const calls = new Map<string, number[]>(); fakeSidecar(calls);
+    const ready = smartBooking.readiness, log = console.log;
+    smartBooking.readiness = async () => null; console.log = () => {};
+    try {
+        await ticks(1);
+        const searches = calls.get('POST /accounts/:id/terms/search')!;
+        assert.ok(searches.length >= 6);
+        for (let i = 1; i < searches.length; i++) assert.ok(searches[i] - searches[i - 1] >= 120000);
+        assert.ok(smartStore.enrollment('long-a')!.failures === 0);
+        assert.ok(db.prepare("SELECT last_check FROM luxmed_monitorings WHERE id='long-a'").get().last_check);
+    } finally { smartBooking.readiness = ready; console.log = log; restore(); }
+});
+
+test('requests count calls, errors and duration per UTC hour and normalized endpoint, then prune after fourteen days', async () => {
+    reset(); const usage = new LuxmedUsage(db);
+    try {
+        let failed = false;
+        globalThis.fetch = async () => { clock += 25; if (failed) throw new TypeError('network');
+            return new Response(JSON.stringify({ success: true, data: [] })); };
+        await luxmedGetReserved(300);
+        failed = true;
+        await assert.rejects(luxmedGetReserved(300));
+        let rows = db.prepare('SELECT * FROM luxmed_api_usage').all() as any[];
+        assert.equal(rows.length, 1); assert.equal(rows[0].calls, 2); assert.equal(rows[0].errors, 1); assert.equal(rows[0].total_ms, 50);
+        clock += 3600000; failed = false;
+        await luxmedCancellationReceipts(300);
+        rows = db.prepare('SELECT * FROM luxmed_api_usage ORDER BY hour').all() as any[];
+        assert.equal(rows.length, 2); assert.notEqual(rows[0].hour, rows[1].hour);
+        assert.equal(rows[1].endpoint, 'GET /accounts/:id/visits/cancellation-receipts');
+        usage.prune(clock + 14 * 86400000); assert.equal(db.prepare('SELECT COUNT(*) AS n FROM luxmed_api_usage').get().n, 1);
+        usage.prune(clock + 15 * 86400000); assert.equal(db.prepare('SELECT COUNT(*) AS n FROM luxmed_api_usage').get().n, 0);
+    } finally { restore(); }
+});
+
+test('expiry and abandoned drafts end once, queue one message each and send one owner summary', async () => {
+    reset(); monitor('expired'); monitor('draft', 2, 2);
+    db.prepare("UPDATE luxmed_monitorings SET date_to=? WHERE id='expired'").run(new Date(clock - 86400000).toISOString().slice(0, 10));
+    db.prepare("UPDATE luxmed_monitorings SET created_at=? WHERE id='draft'").run(new Date(clock - 8 * 86400000).toISOString());
+    db.prepare("UPDATE luxmed_smart_monitors SET state='draft' WHERE monitoring_id='draft'").run();
+    const previousOwner = process.env.OWNER_USER_ID; process.env.OWNER_USER_ID = '999';
+    let summaries = 0;
+    initOwnerAlerts({ sendMessage: async () => { summaries++; return { message_id: 1 }; } } as any);
+    globalThis.fetch = async () => { throw new Error('Idle lifecycle must not call sidecar'); };
+    try {
+        await runLuxmedMonitoringCycle(); await runLuxmedMonitoringCycle();
+        assert.equal(smartStore.enrollment('expired')!.state, 'expired');
+        assert.equal(smartStore.enrollment('draft')!.state, 'abandoned');
+        assert.equal(db.prepare('SELECT COUNT(*) AS n FROM luxmed_monitorings WHERE active=1').get().n, 0);
+        assert.equal(db.prepare("SELECT COUNT(*) AS n FROM luxmed_notification_outbox WHERE id LIKE 'ended:%'").get().n, 2);
+        assert.equal(summaries, 1);
+    } finally { if (previousOwner === undefined) delete process.env.OWNER_USER_ID; else process.env.OWNER_USER_ID = previousOwner; restore(); }
+});
+
+test('auth failures wait without deactivation, database reads preserve backoff, and a portal success resumes monitors', async () => {
+    reset(); monitor('auth', 4, 400);
+    let calls = 0;
+    globalThis.fetch = async url => { calls++;
+        return new Response(JSON.stringify(String(url).includes('cancellation-receipts') ? { success: true, data: [] }
+            : { success: false, error: { code: 'AUTH_FAILED', message: 'Invalid login' } }), { status: String(url).includes('cancellation-receipts') ? 200 : 401 }); };
+    try {
+        await assert.rejects(luxmedGetReserved(400)); await assert.rejects(luxmedGetReserved(400));
+        assert.equal(smartStore.enrollment('auth')!.state, 'waiting');
+        assert.equal(db.prepare("SELECT active FROM luxmed_monitorings WHERE id='auth'").get().active, 1);
+        await luxmedCancellationReceipts(400);
+        const before = calls;
+        await assert.rejects(luxmedGetReserved(400), /waiting/); assert.equal(calls, before);
+        clock += 120000;
+        globalThis.fetch = async () => new Response(JSON.stringify({ success: true, data: [] }));
+        await luxmedGetReserved(400);
+        assert.equal(smartStore.enrollment('auth')!.state, 'active');
+        assert.equal(db.prepare('SELECT state,failures FROM luxmed_account_health WHERE account_id=400').get().state, 'ok');
+        assert.equal(db.prepare('SELECT failures FROM luxmed_account_health WHERE account_id=400').get().failures, 0);
+    } finally { restore(); }
+});
+
+test('monitor failures double the interval to one hour and notify once at five until success', async () => {
+    reset(); monitor();
+    try {
+        for (let n = 1; n <= 7; n++) {
+            smartStore.monitorFailure('test-monitor', 'Ошибка', 600000);
+            assert.equal(smartStore.enrollment('test-monitor')!.next_check - clock, Math.min(3600000, 600000 * 2 ** n));
+        }
+        assert.equal(db.prepare("SELECT COUNT(*) AS n FROM luxmed_notification_outbox WHERE id LIKE 'failures:%'").get().n, 1);
+        await smartStore.deliver(async () => ({ message_id: 1 }));
+        smartStore.monitorSuccess('test-monitor'); assert.equal(smartStore.enrollment('test-monitor')!.failures, 0);
+        for (let n = 0; n < 5; n++) smartStore.monitorFailure('test-monitor', 'Ошибка', 600000);
+        assert.equal(db.prepare("SELECT COUNT(*) AS n FROM luxmed_notification_outbox WHERE delivered_at IS NULL AND id LIKE 'failures:%'").get().n, 1);
+    } finally { restore(); }
+});
+
+test('callback returns 200 after queuing; failed Telegram delivery stays queued and is retried', async () => {
+    reset(); monitor();
+    let status = 200, body: unknown;
+    const res = { status(code: number) { status = code; return this; }, json(value: unknown) { body = value; } } as ExpressResponse;
+    try {
+        queueLuxmedCallback({ body: { chatId: '1', message: 'Слот найден' } } as Request, res);
+        assert.equal(status, 200); assert.deepEqual(body, { success: true });
+        assert.equal(db.prepare('SELECT COUNT(*) AS n FROM luxmed_notification_outbox').get().n, 1);
+        await smartStore.deliver(async () => { throw new Error('Telegram offline'); });
+        assert.equal(db.prepare('SELECT delivered_at FROM luxmed_notification_outbox').get().delivered_at, null);
+        clock += 60000; await smartStore.deliver(async () => ({ message_id: 1 }));
+        assert.equal(db.prepare('SELECT delivered_at FROM luxmed_notification_outbox').get().delivered_at, clock);
+    } finally { restore(); }
+});
+
+test('unknown attempts follow durable 5s, 30s, 2m, 10m, 30m, then hourly reconciliation retries', async () => {
+    reset(); monitor();
+    const attempt = smartStore.begin(1, 1, null, 1, 'retry', { slot: { start: clock + 86400000, end: clock + 86500000 }, baseline: [] });
+    smartStore.outcome(attempt.id, 'unknown');
+    let lookups = 0;
+    const api = { ...smartDependencies, capabilities: async () => [], attempt: async () => { lookups++; return { state: 'unknown' as const }; }, reserved: async () => [] };
+    let coordinator = new SmartBookingCoordinator(smartStore, api, () => null);
+    try {
+        for (const delay of [5000,30000,120000,600000,1800000,3600000,3600000]) {
+            clock += delay - 1; await coordinator.reconcile(); const before = lookups;
+            clock++; await coordinator.reconcile(); assert.equal(lookups, before + 1);
+            coordinator = new SmartBookingCoordinator(smartStore, api, () => null);
+        }
+        assert.equal(lookups, 7);
+    } finally { restore(); }
+});
+
+test('/luxmed scopes monitors, accounts, API usage and last booking attempt to the sender', () => {
+    reset(); monitor('mine', 10, 10); monitor('private-other', 20, 20);
+    new LuxmedUsage(db).record('GET', '/api/v1/accounts/20/visits/reserved', false, 1, clock);
+    smartStore.begin(20, 20, null, 1, 'private', {});
+    try {
+        const status = luxmedStatus(10), text = luxmedStatusText(10);
+        assert.deepEqual(status.monitors.map(m => m.id), ['mine']); assert.deepEqual(status.accounts.map(a => a.id), [10]);
+        assert.equal(status.usage.length, 0); assert.equal(status.lastAttempt, null);
+        assert.match(text, /mine/); assert.doesNotMatch(text, /private-other|Приём 20|Аккаунт 20/);
+        assert.equal(slashMessageNeedsIngressHold('/luxmed'), false);
+        assert.equal(slashMessageNeedsIngressHold('/luxmed@fixture'), false);
+    } finally { restore(); }
+});
+
+test('a cancellation with an unknown result leaves a durable review so idle polling can resolve it', async () => {
+    reset(); const start = clock + 86400000;
+    globalThis.fetch = async () => { throw new TypeError('lost cancellation response'); };
+    try {
+        await assert.rejects(luxmedCancelVisit(700, 77, start)); assert.deepEqual(smartStore.workAccounts(), [700]);
+        let receipts: LuxmedCancellationReceipt[] = [];
+        const api = { ...smartDependencies, capabilities: async () => ['cancellation-receipts-v3'], cancellations: async () => receipts };
+        await new SmartBookingCoordinator(smartStore, api, () => null).reconcile();
+        assert.deepEqual(smartStore.workAccounts(), [700]);
+        clock += 15 * 60000;
+        receipts = [{ accountId: 700, reservationId: 77, startAt: start, state: 'confirmed', confirmedAt: clock,
+            reviewedAt: clock, reviewedBy: 'fixture', reviewReason: 'Checked visit', reviewAction: 'confirmed_cancelled' }];
+        await new SmartBookingCoordinator(smartStore, api, () => null).reconcile();
+        assert.deepEqual(smartStore.workAccounts(), []);
+    }
+    finally { restore(); }
+});
+
+test('cancellation reviews close on pre-dispatch and 4xx failures but keep uncertain outcomes', async t => {
+    for (const [name, status, code, staysOpen] of [
+        ['pre-dispatch', 0, 'ECONNREFUSED', false],
+        ['rejected', 400, '', false],
+        ['unauthorized', 401, '', false],
+        ['not found', 404, '', false],
+        ['rate limited', 429, '', false],
+        ['non-JSON rejection', 403, '', false],
+        ['server failure', 500, '', true],
+        ['timeout', 0, 'TimeoutError', true],
+    ] as const) await t.test(name, async () => {
+        reset(); const start = clock + 86400000;
+        const accountId = 710 + status;
+        let dispatched = false;
+        smartStore.cancellationReview(accountId, 88, start, true);
+        globalThis.fetch = async (_url, init) => {
+            dispatched = true;
+            assert.equal(init?.method, 'DELETE');
+            assert.ok(db.prepare('SELECT 1 FROM luxmed_cancellation_reviews WHERE account_id=? AND reservation_id=77 AND start_at=?')
+                .get(accountId, start));
+            if (code === 'ECONNREFUSED') throw new TypeError('fetch failed', { cause: { code } });
+            if (code === 'TimeoutError') throw Object.assign(new Error('timeout'), { name: code });
+            return new Response(status === 403 ? 'Forbidden' : JSON.stringify({ success: false, error: 'Rejected' }), { status });
+        };
+        try {
+            await assert.rejects(luxmedCancelVisit(accountId, 77, start));
+            assert.equal(dispatched, true);
+            assert.equal(!!db.prepare('SELECT 1 FROM luxmed_cancellation_reviews WHERE account_id=? AND reservation_id=77 AND start_at=?')
+                .get(accountId, start), staysOpen);
+            assert.ok(db.prepare('SELECT 1 FROM luxmed_cancellation_reviews WHERE account_id=? AND reservation_id=88').get(accountId));
+        } finally { restore(); }
+    });
+});
+
+test('cancellation receipts resolve only the same account, reservation and start, and pending receipts keep the hold', async () => {
+    reset(); const start = clock + 2 * 86400000;
+    smartStore.cancellationReview(720, 77, start, true);
+    smartStore.cancellationReview(720, 77, start + 3600000, true);
+    smartStore.cancellationReview(720, 88, start, true);
+    smartStore.cancellationReview(721, 77, start, true);
+    const confirmed = (reservationId: number, startAt: number): LuxmedCancellationReceipt => ({
+        accountId: 720, reservationId, startAt, state: 'confirmed', confirmedAt: clock,
+        reviewedAt: clock, reviewedBy: 'fixture', reviewReason: 'Checked visit', reviewAction: 'confirmed_cancelled',
+    });
+    let receipts: LuxmedCancellationReceipt[] = [confirmed(99, start), { ...confirmed(77, start - 3600000),
+        state: 'verified_still_reserved', reviewAction: 'verified_still_reserved' }];
+    const api = { ...smartDependencies, cancellations: async () => receipts, reserved: async () => [] };
+    const coordinator = new SmartBookingCoordinator(smartStore, api, () => null);
+    const hold = 'An earlier LuxMed cancellation outcome needs verification. Smart booking is on hold.';
+    try {
+        assert.equal(await coordinator['syncCancellationReceipts'](720), hold);
+        assert.equal(db.prepare('SELECT COUNT(*) AS n FROM luxmed_cancellation_reviews').get().n, 4);
+        receipts = [confirmed(77, start), { accountId: 720, reservationId: 77, startAt: start + 3600000, state: 'pending' }];
+        assert.equal(await coordinator['syncCancellationReceipts'](720), hold);
+        assert.deepEqual(db.prepare('SELECT account_id,reservation_id,start_at FROM luxmed_cancellation_reviews ORDER BY account_id,reservation_id').all(), [
+            { account_id: 720, reservation_id: 77, start_at: start + 3600000 },
+            { account_id: 720, reservation_id: 88, start_at: start },
+            { account_id: 721, reservation_id: 77, start_at: start },
+        ]);
+        smartStore.cancellationReview(720, 88, start, false);
+        clock += 86400000;
+        assert.equal(await coordinator['syncCancellationReceipts'](720), hold);
+        assert.ok(db.prepare('SELECT 1 FROM luxmed_cancellation_reviews WHERE account_id=720').get());
+        assert.deepEqual(smartStore.workAccounts(), [720, 721]);
+    } finally { restore(); }
+});
+
+test('a cancellation without a matching receipt expires after 24 hours and alerts the owner once', async () => {
+    reset(); const opened = clock, start = clock + 2 * 86400000;
+    smartStore.cancellationReview(730, 77, start, true);
+    const api = { ...smartDependencies, cancellations: async () => [] };
+    const coordinator = new SmartBookingCoordinator(smartStore, api, () => null);
+    const previousOwner = process.env.OWNER_USER_ID; process.env.OWNER_USER_ID = '999';
+    const alerts: string[] = [];
+    initOwnerAlerts({ sendMessage: async (_id: number, message: string) => { alerts.push(message); return { message_id: 1 }; } } as any);
+    try {
+        clock = opened + 86400000 - 1;
+        smartStore.cancellationReview(730, 77, start, true);
+        assert.equal(db.prepare('SELECT opened_at FROM luxmed_cancellation_reviews').get().opened_at, opened);
+        assert.ok(await coordinator['syncCancellationReceipts'](730));
+        assert.deepEqual(smartStore.workAccounts(), [730]); assert.equal(alerts.length, 0);
+        clock++;
+        assert.equal(await coordinator['syncCancellationReceipts'](730), null);
+        assert.deepEqual(smartStore.workAccounts(), []);
+        await coordinator['syncCancellationReceipts'](730);
+        assert.equal(alerts.length, 1);
+        assert.match(alerts[0], /730/); assert.match(alerts[0], /77/);
+        assert.ok(alerts[0].includes(new Date(start).toISOString()));
+    } finally { if (previousOwner === undefined) delete process.env.OWNER_USER_ID; else process.env.OWNER_USER_ID = previousOwner; restore(); }
+});
+
+test('an acknowledged booking still gets schedule conflict warnings when no account has work, at most every five minutes', async () => {
+    reset(); monitor('finished', 74, 740);
+    const day = new Date(clock + 2 * 86400000).toISOString().slice(0, 10);
+    const policy: AvailabilityPolicy = { version: 1, timezone: 'Europe/Warsaw', originLocationId: 'home',
+        windows: [{ date: day, from: '08:00', to: '20:00' }], commitments: [], unresolved: [], softPreferences: [],
+        maxTransitMinutes: 45, maxTaxiMinutes: 30, preparationConfirmed: false };
+    smartStore.draft(74, policy);
+    const home = smartStore.place(74, 'home', 'Home', 52, 21);
+    smartStore.verifyLocation(74, home.id, home.revision);
+    const slot: Slot = { id: 'booked', start: zonedTime(`${day}T12:00:00`), end: zonedTime(`${day}T12:30:00`),
+        telemedicine: true, preparationRequired: false };
+    const journey = await evaluateSlot(slot, policy, smartStore.places(74), [], async () => null);
+    assert.ok(journey);
+    smartStore.saveSnapshot(740, [], { from: slot.start - 86400000, to: slot.end + 86400000 });
+    const attempt = smartStore.begin(74, 740, 'finished', smartStore.policy(74)!.revision, 'booked',
+        { slot, journey, cityId: 1, reservationRevision: smartStore.snapshot(740)!.revision });
+    smartStore.succeed(attempt.id, 77, { id: 'reservation:77', start: slot.start, end: slot.end, locationId: 'home' }, 'Booked');
+    smartStore.acknowledge(attempt.id, 77);
+    assert.deepEqual(smartStore.workAccounts(), []);
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; throw new Error('Journey review must use saved facts'); };
+    const warnings = () => db.prepare("SELECT COUNT(*) AS n FROM luxmed_notification_outbox WHERE id LIKE 'travel-conflict:%'").get().n;
+    try {
+        await runLuxmedMonitoringCycle(); assert.equal(warnings(), 0);
+        smartStore.setScheduleAppointment(74, { id: 'conflict', name: 'Call', date: day, from: '12:00', to: '12:30', locationId: 'home' });
+        clock += 5 * 60000 - 1; await runLuxmedMonitoringCycle(); assert.equal(warnings(), 0);
+        clock++; await runLuxmedMonitoringCycle(); assert.equal(warnings(), 1);
+        smartStore.setScheduleAppointment(74, { id: 'conflict', name: 'Updated call', date: day, from: '12:00', to: '12:30', locationId: 'home' });
+        await runLuxmedMonitoringCycle(); assert.equal(warnings(), 1);
+        clock += 5 * 60000; await runLuxmedMonitoringCycle(); assert.equal(warnings(), 2);
+        assert.equal(calls, 0);
+    } finally { restore(); }
+});
+
+test('auth failures never enroll legacy monitors, including after the startup migration', async () => {
+    reset(); monitor('legacy-auth', 75, 750); monitor('smart-auth', 75, 750);
+    db.prepare("DELETE FROM luxmed_smart_monitors WHERE monitoring_id='legacy-auth'").run();
+    db.prepare("UPDATE luxmed_monitorings SET autobook=1 WHERE id='legacy-auth'").run();
+    globalThis.fetch = async () => new Response(JSON.stringify({ success: false, error: { code: 'AUTH_FAILED', message: 'Invalid login' } }), { status: 401 });
+    try {
+        await assert.rejects(luxmedGetReserved(750));
+        assert.equal(smartStore.authError(750), true);
+        assert.equal(smartStore.enrollment('legacy-auth'), null);
+        assert.equal(smartStore.enrollment('smart-auth')!.state, 'waiting');
+        applyColumnMigrations(db);
+        assert.equal(smartStore.enrollment('legacy-auth'), null);
+        assert.deepEqual(db.prepare("SELECT active,autobook FROM luxmed_monitorings WHERE id='legacy-auth'").get(), { active: 1, autobook: 1 });
+        smartStore.portalHealth(750, 'SIDECAR_UNAVAILABLE');
+        assert.equal(smartStore.authError(750), true);
+        clock += 3600000;
+        globalThis.fetch = async () => new Response(JSON.stringify({ success: true, data: [] }));
+        await luxmedGetReserved(750);
+        assert.equal(smartStore.authError(750), false);
+        assert.equal(smartStore.enrollment('smart-auth')!.state, 'active');
+        assert.equal(smartStore.enrollment('legacy-auth'), null);
+    } finally { restore(); }
+});
+
+test('failed login searches are limited to one hourly probe per account for both legacy and smart monitors, then resume', async t => {
+    for (const kind of ['legacy', 'smart'] as const) await t.test(kind, async () => {
+        reset(); const userId = kind === 'legacy' ? 76 : 77, accountId = userId * 10;
+        for (const id of [`${kind}-auth-a`, `${kind}-auth-b`]) {
+            monitor(id, userId, accountId);
+            if (kind === 'legacy') {
+                db.prepare('DELETE FROM luxmed_smart_monitors WHERE monitoring_id=?').run(id);
+                db.prepare('UPDATE luxmed_monitorings SET autobook=1 WHERE id=?').run(id);
+            }
+        }
+        const calls = new Map<string, number[]>(), searches: number[] = [];
+        let reject = true;
+        fakeSidecar(calls); const success = globalThis.fetch;
+        globalThis.fetch = async (url, init) => {
+            const path = new URL(String(url)).pathname;
+            if (path.endsWith('/terms/search') || path.endsWith('/reserved/verified')) {
+                if (path.endsWith('/terms/search')) searches.push(clock);
+                if (reject) return new Response(JSON.stringify({ success: false, error: { code: 'AUTH_FAILED', message: 'Invalid login' } }), { status: 401 });
+            }
+            return success(url, init);
+        };
+        const ready = smartBooking.readiness, log = console.log, warn = console.warn, error = console.error, random = Math.random;
+        smartBooking.readiness = async () => null; console.log = () => {}; console.warn = () => {}; console.error = () => {}; Math.random = () => 0;
+        try {
+            await ticks(24);
+            assert.ok(searches.length > 0 && searches.length <= 24, `${kind}: ${searches.length} failed searches`);
+            for (let i = 1; i < searches.length; i++) assert.ok(searches[i] - searches[i - 1] >= 3600000);
+            assert.equal(smartStore.authError(accountId), true);
+            assert.equal(db.prepare('SELECT COUNT(*) AS n FROM luxmed_monitorings WHERE account_id=? AND active=1').get(accountId).n, 2);
+            if (kind === 'legacy') assert.equal(db.prepare('SELECT COUNT(*) AS n FROM luxmed_smart_monitors').get().n, 0);
+            const before = searches.length;
+            reject = false; await ticks(2);
+            assert.equal(smartStore.authError(accountId), false);
+            assert.ok(searches.length > before + 2, 'successful probe restores normal search intervals');
+            assert.ok(searches.some((at, i) => i > before && at - searches[i - 1] < 3600000));
+        } finally { smartBooking.readiness = ready; console.log = log; console.warn = warn; console.error = error; Math.random = random; restore(); }
+    });
+});
+
+test('a rejected login waits and a successful login resumes the linked account', async () => {
+    reset(); monitor('login', 9, 900);
+    let reject = true;
+    globalThis.fetch = async () => new Response(JSON.stringify(reject
+        ? { success: false, error: { code: 'AUTH_FAILED', message: 'Invalid login' } }
+        : { success: true, data: { userId: 9, accountId: 900, username: 'fixture' } }), { status: reject ? 401 : 200 });
+    try {
+        await assert.rejects(luxmedLogin('fixture', 'never-log-this-password', '9'));
+        assert.equal(smartStore.enrollment('login')!.state, 'waiting');
+        db.prepare("UPDATE luxmed_smart_monitors SET next_check=? WHERE monitoring_id='login'").run(clock + 3600000);
+        reject = false; await luxmedLogin('fixture', 'never-log-this-password', '9');
+        assert.equal(smartStore.enrollment('login')!.state, 'active');
+        assert.equal(smartStore.enrollment('login')!.next_check, 0);
+    } finally { restore(); }
+});
+
+test('hourly summaries log once per endpoint and failures never log response bodies or tokens', async () => {
+    reset(); const usage = new LuxmedUsage(db);
+    const log = console.log, error = console.error, messages: unknown[][] = [];
+    console.log = (...args) => { messages.push(args); }; console.error = (...args) => { messages.push(args); };
+    try {
+        usage.record('GET', '/api/v1/accounts/901/visits/cancellation-receipts', false, 10, clock);
+        usage.record('GET', '/api/v1/accounts/902/visits/cancellation-receipts', true, 30, clock);
+        assert.equal(messages.length, 0);
+        clock += 3600000; usage.flush(clock); usage.flush(clock);
+        assert.equal(messages.length, 1);
+        assert.deepEqual(messages[0][1], { hour: new Date(clock - 3600000).toISOString().slice(0, 13),
+            endpoint: 'GET /accounts/:id/visits/cancellation-receipts', calls: 2, errors: 1, total_ms: 40 });
+        globalThis.fetch = async () => new Response(JSON.stringify({ success: false, error: 'private-response-token' }), { status: 500 });
+        await assert.rejects(luxmedGetReserved(903));
+        assert.doesNotMatch(JSON.stringify(messages), /private-response-token/);
+        assert.equal(db.prepare('SELECT errors FROM luxmed_api_usage WHERE account_id=903').get().errors, 1);
+        assert.equal(usageEndpoint('POST', '/api/v1/accounts/901/visits/cancellation-receipts/77/acknowledge-move'),
+            'POST /accounts/:id/visits/cancellation-receipts/:id/acknowledge-move');
+    } finally { console.log = log; console.error = error; restore(); }
+});
+
+test('ending a monitor is atomic and idempotent for stop, account change and successful booking', async () => {
+    reset(); monitor('stop', 51, 51); monitor('switch', 52, 52); monitor('book', 53, 53);
+    const { LuxmedStopMonitoring } = await import('../tools.luxmed.ts');
+    try {
+        assert.equal((await LuxmedStopMonitoring.execute({ userId: 52, monitoring_id: 'stop' })).success, false);
+        assert.equal((await LuxmedStopMonitoring.execute({ userId: 51, monitoring_id: 'stop' })).success, true);
+        assert.equal((await LuxmedStopMonitoring.execute({ userId: 51, monitoring_id: 'stop' })).success, false);
+        saveLuxmedAccount(52, 520, 'new-account'); saveLuxmedAccount(52, 520, 'new-account');
+        const attempt = smartStore.begin(53, 53, 'book', 1, 'slot', { slot: { start: clock + 86400000 } });
+        smartStore.succeed(attempt.id, 77, { id: 'reservation:77', start: clock, end: clock + 10000 }, 'Записал тебя.');
+        smartStore.succeed(attempt.id, 77, { id: 'reservation:77', start: clock, end: clock + 10000 }, 'Записал тебя.');
+        assert.deepEqual(['stop','switch','book'].map(id => smartStore.enrollment(id)!.state), ['stopped','stopped','booked']);
+        assert.equal(db.prepare('SELECT COUNT(*) AS n FROM luxmed_monitorings WHERE active=1').get().n, 0);
+        assert.equal(db.prepare('SELECT COUNT(*) AS n FROM luxmed_notification_outbox').get().n, 3);
+    } finally { restore(); }
+});

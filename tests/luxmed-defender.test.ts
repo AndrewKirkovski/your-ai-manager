@@ -76,8 +76,8 @@ test('switching LuxMed accounts stops old monitors in the same transaction', () 
     globalDb.prepare("UPDATE luxmed_smart_monitors SET state='active' WHERE monitoring_id='old-account-monitor'").run();
     saveLuxmedAccount(42, 200, 'second');
     assert.equal(getActiveLuxmedMonitoringsByUser(42).length, 0);
-    assert.equal(smartStore.enrollment('old-account-monitor')?.state, 'paused');
-    assert.match(smartStore.enrollment('old-account-monitor')?.status || '', /account changed/i);
+    assert.equal(smartStore.enrollment('old-account-monitor')?.state, 'stopped');
+    assert.match(smartStore.enrollment('old-account-monitor')?.status || '', /аккаунт изменился/i);
     assert.equal(smartStore.accountTransition(42), true);
 });
 

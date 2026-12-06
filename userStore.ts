@@ -1423,8 +1423,8 @@ export function saveLuxmedAccount(userId: number, accountId: number, username: s
         }
         stmts.upsertLuxmedAccount.run(userId, accountId, username, new Date().toISOString());
         if (previous !== null && previous !== accountId) {
-            db.prepare('UPDATE luxmed_monitorings SET active=0 WHERE user_id=? AND account_id<>?').run(userId, accountId);
-            db.prepare("UPDATE luxmed_smart_monitors SET state='paused', status='LuxMed account changed; create and confirm a new monitor' WHERE user_id=? AND monitoring_id IN (SELECT id FROM luxmed_monitorings WHERE account_id<>?)").run(userId, accountId);
+            const monitors = db.prepare('SELECT id FROM luxmed_monitorings WHERE user_id=? AND account_id<>? AND active=1').all(userId, accountId) as { id: string }[];
+            for (const monitor of monitors) smartStore.endMonitor(monitor.id, 'stopped', 'LuxMed: аккаунт изменился. Создай и подтверди новый мониторинг.');
             db.prepare("UPDATE luxmed_availability SET state='draft',revision=revision+1,confirmation_token=NULL,updated_at=? WHERE user_id=?").run(Date.now(), userId);
         }
     })();
@@ -1529,7 +1529,7 @@ export function createLuxmedMonitoring(config: Omit<LuxmedMonitoringConfig, 'las
     if (config.maxTransitMinutes != null && (!Number.isFinite(config.maxTransitMinutes) || config.maxTransitMinutes < 0)) {
         throw new Error('maxTransitMinutes must be a finite non-negative number');
     }
-    const now = new Date().toISOString();
+    const now = new Date(Date.now()).toISOString();
     stmts.insertLuxmedMonitoring.run({
         id: config.id,
         user_id: config.userId,
@@ -1566,7 +1566,7 @@ export function deactivateLuxmedMonitoring(id: string, userId: number): boolean 
 }
 
 export function updateLuxmedMonitoringLastCheck(id: string): void {
-    stmts.updateLuxmedMonitoringLastCheck.run(new Date().toISOString(), id);
+    stmts.updateLuxmedMonitoringLastCheck.run(new Date(Date.now()).toISOString(), id);
 }
 
 // ============== USER ADDRESSES ==============

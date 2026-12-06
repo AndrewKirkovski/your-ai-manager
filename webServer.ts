@@ -3,16 +3,16 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import type TelegramBot from 'node-telegram-bot-api';
 import { getAllUsers, getUser, updateUserTask, updateUserMemory, updateMessageById, getRecentImages, getTrackedStatNames, getLatestStat, getStatCount, getTokenUsageStats, getDistinctTokenModels, listStickerCacheEntries, updateStickerCacheText, getStickerCacheEntry, refreshStickerCacheFileId, type TokenUsageScope, type StickerCacheKind } from './userStore';
-import { textify, stripSystemTags, safeSend } from './telegramFormat';
+import { textify, stripSystemTags } from './telegramFormat';
 import { renderTgsFrames } from './tgsRenderer';
 import { condenseStickerDescription } from './tools.stickercache';
+import { luxmedStatus } from './luxmedStatus';
+import { queueLuxmedCallback } from './luxmedWebhook';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Bot instance — set via startWebServer(bot). webServer used to be a side-effect
-// import; now it's a function call so the LuxMed webhook can actually deliver
-// notifications via bot.sendMessage instead of just logging them.
+// Bot instance for downloading Telegram media, set via startWebServer(bot).
 let botInstance: TelegramBot | null = null;
 
 const app = express();
@@ -513,6 +513,10 @@ function detectFileFormat(buf: Buffer): FileFormat {
     return { mime: 'image/webp' };
 }
 
+app.get('/api/luxmed/status', (_req: Request, res: Response) => {
+    res.json(luxmedStatus());
+});
+
 // LuxMed monitoring webhook — receives notifications from the sidecar.
 // Reachable on 0.0.0.0 inside the Docker network; protected by a shared secret.
 // Accepts the secret either as `X-Luxmed-Secret` header (preferred) or as a
@@ -530,28 +534,7 @@ app.post('/api/luxmed/monitoring-callback', async (req: Request, res: Response) 
         if (headerSecret !== LUXMED_WEBHOOK_SECRET && querySecret !== LUXMED_WEBHOOK_SECRET) {
             return res.status(401).json({ error: 'Invalid webhook secret' });
         }
-        const { chatId, message } = req.body as { chatId?: string; sourceSystemId?: number; message?: string };
-        if (!chatId || !message) {
-            res.status(400).json({ error: 'Missing chatId or message' });
-            return;
-        }
-        console.log(`[LuxMed webhook] chatId=${chatId}: ${message.slice(0, 100)}`);
-
-        // Deliver to Telegram. The sidecar's chatId is a string but bot.sendMessage
-        // accepts string|number — Telegram chat IDs are numeric, so coerce.
-        // We DON'T propagate the send failure back to the sidecar (still 200) —
-        // a transient Telegram outage shouldn't make the sidecar retry forever.
-        if (!botInstance) {
-            console.warn('[LuxMed webhook] received notification but bot instance not initialized; dropping');
-        } else {
-            const numericChatId = /^-?\d+$/.test(chatId) ? Number(chatId) : chatId;
-            try {
-                await safeSend(botInstance, numericChatId, message);
-            } catch (sendErr) {
-                console.error('[LuxMed webhook] safeSend failed:', sendErr instanceof Error ? sendErr.message : sendErr);
-            }
-        }
-        res.json({ success: true });
+        queueLuxmedCallback(req, res);
     } catch (error) {
         console.error('LuxMed webhook error:', error);
         res.status(500).json({ error: 'Webhook processing failed' });
@@ -561,9 +544,8 @@ app.post('/api/luxmed/monitoring-callback', async (req: Request, res: Response) 
 const PORT = process.env.WEB_PORT || 3000;
 
 /**
- * Start the admin/webhook web server. Pass the running bot so the LuxMed
- * monitoring webhook can deliver notifications via bot.sendMessage. Call this
- * once from index.ts after the TelegramBot instance is constructed.
+ * Start the admin/webhook web server. Pass the running bot for Telegram media.
+ * LuxMed callbacks enter the notification outbox before they return success.
  */
 export function startWebServer(bot: TelegramBot): void {
     botInstance = bot;

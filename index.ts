@@ -19,6 +19,7 @@ import { initSmartBookingTools, availabilityContext } from './tools.luxmedSmart'
 import { smartStore } from './luxmedSmartStore';
 import { availabilityTurn } from './luxmedConversation';
 import { slashMessageNeedsIngressHold } from './luxmedAvailabilityIngress';
+import { luxmedStatusText } from './luxmedStatus';
 import { OpenAIProvider } from './aiProvider.openai';
 import { AnthropicProvider } from './aiProvider.anthropic';
 import type { AIProvider } from './aiProvider';
@@ -1106,6 +1107,10 @@ bot.onText(/\/stats/, serialTextHandler(async (msg) => {
 // opening a connection to Murzik. The optional challenge makes the reply fresh.
 bot.onText(/^\/version(?:@[A-Za-z0-9_]+)?(?:\s+([A-Za-z0-9_-]{8,64}))?$/, serialTextHandler(async (msg, match) => {
     await safeSend(bot, msg.chat.id, releaseVersionReply(match?.[1]));
+}));
+
+bot.onText(/^\/luxmed(?:@[A-Za-z0-9_]+)?$/, serialTextHandler(async (msg) => {
+    if (msg.from) await safeSend(bot, msg.chat.id, luxmedStatusText(msg.from.id), { parse_mode: undefined });
 }));
 
 bot.onText(/\/help/, serialTextHandler(async (msg) => {

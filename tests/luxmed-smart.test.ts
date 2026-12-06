@@ -846,7 +846,7 @@ test('a succeeded legacy barrier clears only after the exact reservation appears
     assert.deepEqual(requestedCoverage, coverage);
     assert.equal(f.store.snapshot(1)?.value.some((event: any) => event.eventId === 77), true);
     f.api.reserved = async () => [{ eventId: 77, date, dateTo, eventType: 'Telemedicine' } as any];
-    await f.coordinator.process(f.config, []);
+    await f.coordinator.reconcile();
     assert.equal(acknowledgements, 1);
     assert.equal(f.store.snapshot(1)?.value.some((event: any) => event.eventId === 77), true);
     assert.equal(f.books(), 0);
@@ -859,12 +859,12 @@ test('a confirmed cancellation can clear its matching legacy barrier without rev
     let acknowledged = false;
     f.api.legacyBarrier = async () => acknowledged ? { state: 'clear' } : { id: 'legacy-2', state: 'succeeded', reservationId: 77, start };
     f.api.acknowledgeLegacy = async () => { acknowledged = true; };
-    await f.coordinator.process(f.config, []);
+    await f.coordinator.reconcile();
     assert.equal(acknowledged, true);
     assert.equal(f.books(), 0);
     f.store.db.close();
 });
-test('background reconciliation clears a verified legacy barrier without a smart monitor or provider keys', async () => {
+test('background reconciliation skips a legacy barrier when the account has no remaining work', async () => {
     const f = coordinatorFixture();
     f.store.db.prepare('UPDATE luxmed_monitorings SET active=0').run();
     f.api.capabilities = async () => ['legacy-booking-barrier-v1'];
@@ -874,7 +874,7 @@ test('background reconciliation clears a verified legacy barrier without a smart
     f.api.acknowledgeLegacy = async () => { acknowledged = true; };
     f.api.reserved = async () => [{ eventId: 77, date: f.term.term.dateTimeFrom.dateTimeLocal!, dateTo: f.term.term.dateTimeTo.dateTimeLocal!, eventType: 'Telemedicine' } as any];
     await f.coordinator.reconcile();
-    assert.equal(acknowledged, true);
+    assert.equal(acknowledged, false);
     assert.equal(f.books(), 0);
     f.store.db.close();
 });
@@ -891,6 +891,7 @@ test('unknown outcome blocks a second booking and reconciles after coordinator r
     const f = coordinatorFixture(); f.api.book = async () => { throw new Error('lost response'); };
     assert.equal((await f.coordinator.process(f.config, [f.term])).state, 'unknown');
     assert.equal((await f.coordinator.process(f.config, [f.term])).state, 'waiting');
+    f.store.db.prepare('UPDATE luxmed_booking_attempts SET updated_at=updated_at-5000').run();
     const restarted = new SmartBookingCoordinator(f.store, f.api, () => null); await restarted.reconcile();
     assert.equal(f.store.pending(1).length, 0); assert.equal(f.store.blocks(1).length, 1); f.store.db.close();
 });
@@ -979,6 +980,7 @@ test('confirmed cancellation prevents a lost-response reconciliation from restor
     assert.equal((await f.coordinator.process(f.config, [f.term])).state, 'unknown');
     const attempt = f.store.pending(1)[0];
     f.store.confirmCancellation(1, 77, slotFromTerm(f.term, 1).start);
+    f.store.db.prepare('UPDATE luxmed_booking_attempts SET updated_at=updated_at-5000').run();
     await new SmartBookingCoordinator(f.store, f.api, () => null).reconcile();
     assert.equal(f.store.attempt(attempt.id)?.state, 'cancelled');
     assert.equal(f.store.attempt(attempt.id)?.reservation_id, 77);
@@ -1012,6 +1014,7 @@ test('a durable sidecar receipt clears a booked block after bot restart', async 
     f.api.cancellations = async () => [{ accountId: 1, reservationId: 77, startAt: start,
         state: 'confirmed' as const, confirmedAt: Date.now(), reviewedAt: Date.now(),
         reviewedBy: 'operator', reviewReason: 'Provider confirmed cancellation', reviewAction: 'confirmed_cancelled' }];
+    f.store.cancellationReview(1, 77, start, true);
     await new SmartBookingCoordinator(f.store, f.api, () => null).reconcile();
     assert.equal(f.store.blocks(1).length, 0);
     assert.equal((f.store.db.prepare('SELECT state FROM luxmed_booking_attempts WHERE reservation_id=77').get() as { state: string }).state, 'cancelled');
@@ -1083,7 +1086,7 @@ test('a reviewed move replaces the saved visit time before releasing the sidecar
         assert.equal(f.store.blocks(1)[0].locationId, undefined);
         acknowledged++;
     };
-    await f.coordinator.process(f.config, []);
+    await f.coordinator.reconcile();
     assert.equal(acknowledged, 1);
     assert.equal(f.store.blocks(1)[0].end, movedEnd + 10 * 60000);
     const busy = await f.coordinator.intervals(1, 1, 1);
@@ -1195,6 +1198,8 @@ test('chat cancellation does not dispatch DELETE on an older sidecar image', asy
     globalDb.prepare("INSERT OR REPLACE INTO luxmed_accounts(user_id,account_id,username,created_at) VALUES (?,?,?,'2026-10-01')")
         .run(userId, accountId, 'fixture-old-sidecar');
     const oldFetch = globalThis.fetch;
+    const oldNow = Date.now;
+    Date.now = () => oldNow() + 600001;
     let deleteCalled = false;
     globalThis.fetch = async (_url, init) => {
         if (init?.method === 'DELETE') deleteCalled = true;
@@ -1205,7 +1210,7 @@ test('chat cancellation does not dispatch DELETE on an older sidecar image', asy
         assert.equal(result.success, false);
         assert.match(result.message, /sidecar review update/i);
         assert.equal(deleteCalled, false);
-    } finally { globalThis.fetch = oldFetch; }
+    } finally { globalThis.fetch = oldFetch; Date.now = oldNow; }
 });
 test('chat booking cannot use the legacy direct endpoint without confirmed availability', async () => {
     const userId = 78101;
@@ -1440,13 +1445,13 @@ test('a confirmed provider warning is delivered with the booked reservation', as
     assert.equal(f.store.blocks(1).length, 1);
     f.store.db.close();
 });
-test('active smart monitoring refreshes reservation coverage before it reaches one minute old', async () => {
+test('active smart monitoring refreshes background reservation coverage after ten minutes', async () => {
     const f = coordinatorFixture(); let calls = 0;
     f.api.reserved = async () => { calls++; return []; };
     await f.coordinator.refreshActiveReservations([f.config]);
     await f.coordinator.refreshActiveReservations([f.config]);
     assert.equal(calls, 1);
-    f.store.db.prepare('UPDATE luxmed_reservation_snapshots SET fetched_at=? WHERE account_id=?').run(Date.now() - 51000, 1);
+    f.store.db.prepare('UPDATE luxmed_reservation_snapshots SET fetched_at=? WHERE account_id=?').run(Date.now() - 610000, 1);
     (f.coordinator as any).backgroundReservationNextAttempt.delete(1);
     await f.coordinator.refreshActiveReservations([f.config]);
     assert.equal(calls, 2);
@@ -1460,7 +1465,7 @@ test('background reservation refresh honors provider Retry-After', async () => {
         calls++;
         if (calls === 1) {
             const error = new LuxmedApiError('Rate limited', 'RATE_LIMIT', 429);
-            error.retryAfterMs = 60000;
+            error.retryAfterMs = 1200000;
             throw error;
         }
         return [];
@@ -1468,7 +1473,7 @@ test('background reservation refresh honors provider Retry-After', async () => {
     try {
         await f.coordinator.refreshActiveReservations([f.config]);
         await f.coordinator.refreshActiveReservations([f.config]);
-        clock += 59999;
+        clock += 1199999;
         await f.coordinator.refreshActiveReservations([f.config]);
         assert.equal(calls, 1);
         clock++;
@@ -2104,7 +2109,7 @@ test('scheduler combines duplicate searches and does not poll before the next du
     store.verifyLocation(20, home.id, verifiedHome.revision); store.draft(20, policy);
     const confirmation = store.confirmation(20); store.confirm(20, confirmation.token, confirmation.revision);
     const date = DateTime.now().plus({days:2}).toISODate()!;
-    const endDate = DateTime.now().plus({days:33}).toISODate()!;
+    const endDate = DateTime.now().plus({days:6}).toISODate()!;
     for (const id of ['duplicate-a', 'duplicate-b']) {
         createLuxmedMonitoring({id,userId:20,accountId:20,serviceId:6,serviceName:'Fixture',cityId:1,cityName:'Warszawa',clinicIds:null,doctorIds:null,englishOnly:false,dateFrom:date,dateTo:endDate,timeFrom:'08:00',timeTo:'20:00',autobook:true,rebookIfExists:false});
         store.enroll(id, 20); globalDb.prepare("UPDATE luxmed_smart_monitors SET state='active' WHERE monitoring_id=?").run(id);
@@ -2127,34 +2132,32 @@ test('scheduler combines duplicate searches and does not poll before the next du
         await runLuxmedMonitoringCycle(); assert.equal(searches, 0); assert.equal(decisions, 0);
         globalDb.prepare('UPDATE luxmed_smart_monitors SET next_check=0 WHERE user_id=20').run();
         smartBooking.legacyMonitorIssue = async () => null;
-        await runLuxmedMonitoringCycle(); assert.equal(searches, 3); assert.equal(decisions, 2);
+        await runLuxmedMonitoringCycle(); assert.equal(searches, 1); assert.equal(decisions, 2);
         assert.ok(windows[0].dateFrom.startsWith(date));
-        assert.ok(windows[2].dateTo.startsWith(endDate));
-        assert.equal(Date.parse(windows[1].dateFrom), Date.parse(windows[0].dateTo) + 1000);
-        assert.equal(Date.parse(windows[2].dateFrom), Date.parse(windows[1].dateTo) + 1000);
+        assert.ok(windows[0].dateTo.startsWith(endDate));
         const due = store.enrollment('duplicate-a')!.next_check; assert.equal(due - clock, 600000);
         const reopened = new Database(globalDb.serialize());
         assert.equal(new SmartBookingStore(reopened).enrollment('duplicate-a')!.next_check, due);
         reopened.close();
-        await runLuxmedMonitoringCycle(); assert.equal(searches, 3); assert.equal(decisions, 2);
+        await runLuxmedMonitoringCycle(); assert.equal(searches, 1); assert.equal(decisions, 2);
         globalDb.prepare('UPDATE luxmed_smart_monitors SET next_check=0 WHERE user_id=20').run();
-        await runLuxmedMonitoringCycle(); assert.equal(searches, 3); assert.equal(decisions, 4);
+        await runLuxmedMonitoringCycle(); assert.equal(searches, 1); assert.equal(decisions, 4);
         smartBooking.process = async () => { decisions++; return {state:'retryable_failure',message:'Provider did not accept preparation'}; };
         globalDb.prepare('UPDATE luxmed_smart_monitors SET next_check=0 WHERE user_id=20').run();
         await runLuxmedMonitoringCycle();
-        assert.equal(decisions, 5);
+        assert.equal(decisions, 6);
         for (const id of ['duplicate-a', 'duplicate-b']) {
             const enrollment = store.enrollment(id)!;
             assert.equal(enrollment.failures, 1);
-            assert.equal(enrollment.next_check - clock, 600000);
+            assert.equal(enrollment.next_check - clock, 1200000);
         }
-        await runLuxmedMonitoringCycle(); assert.equal(decisions, 5);
-        clock += 599999;
-        await runLuxmedMonitoringCycle(); assert.equal(decisions, 5);
+        await runLuxmedMonitoringCycle(); assert.equal(decisions, 6);
+        clock += 1199999;
+        await runLuxmedMonitoringCycle(); assert.equal(decisions, 6);
         clock++;
         Math.random = () => 0.999999;
         smartBooking.process = async () => { decisions++; return {state:'waiting',message:'Recovered'}; };
-        await runLuxmedMonitoringCycle(); assert.equal(searches, 6); assert.equal(decisions, 7);
+        await runLuxmedMonitoringCycle(); assert.equal(searches, 2); assert.equal(decisions, 8);
         assert.equal(store.enrollment('duplicate-a')!.next_check - clock, 900000);
         assert.equal(store.enrollment('duplicate-a')!.failures, 0);
         deactivateLuxmedMonitoring('duplicate-b', 20);
@@ -2172,7 +2175,8 @@ test('scheduler combines duplicate searches and does not poll before the next du
             await runLuxmedMonitoringCycle();
             assert.equal(searches, callsBefore + 1);
             const enrollment = store.enrollment('duplicate-a')!;
-            const delay = retry === '1800' ? 1800000 : retry === 'http-date' ? 1500000 : 600000;
+            const delay = Math.max(Math.min(3600000, 600000 * 2 ** enrollment.failures),
+                retry === '1800' ? 1800000 : retry === 'http-date' ? 1500000 : 0);
             assert.equal(enrollment.next_check, clock + delay, `Retry-After=${retry}`);
             assert.equal(enrollment.state, 'active');
             assert.ok(enrollment.failures > 0);

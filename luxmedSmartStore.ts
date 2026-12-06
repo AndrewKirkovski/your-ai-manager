@@ -7,7 +7,7 @@ import { providerStreetMatches } from './googleRoutes';
 import { recordEvent } from './eventLog';
 
 export interface SavedPolicy { userId: number; revision: number; policy: AvailabilityPolicy; state: string; holdToken: string | null; }
-export interface Enrollment { monitoring_id: string; user_id: number; state: string; status: string; next_check: number; failures: number; confirmed_fingerprint: string | null; confirmed_provider_fingerprint: string | null; confirmed_clinic_fingerprint: string | null; }
+export interface Enrollment { monitoring_id: string; user_id: number; state: string; status: string; next_check: number; failures: number; desired_autobook: number | null; confirmed_fingerprint: string | null; confirmed_provider_fingerprint: string | null; confirmed_clinic_fingerprint: string | null; }
 export interface SelectedClinicIdentity { clinicId: number; sourceLabel: string; address: string; placeRevision: string; }
 export interface BookingAttempt {
     id: string; user_id: number; account_id: number; monitoring_id: string | null; fingerprint: string;
@@ -67,6 +67,106 @@ export function preparationFacts(term: LuxmedTerm): PreparationFacts | null {
 export class SmartBookingStore {
     private delivering = false;
     constructor(readonly db: Database.Database) { }
+    endMonitor(monitoringId: string, state: 'booked' | 'expired' | 'stopped' | 'abandoned', reasonRu: string): boolean {
+        return this.db.transaction(() => {
+            const monitor = this.db.prepare(`SELECT m.user_id,m.active,s.state FROM luxmed_monitorings m
+                LEFT JOIN luxmed_smart_monitors s ON s.monitoring_id=m.id WHERE m.id=?`).get(monitoringId) as
+                { user_id: number; active: number; state: string | null } | undefined;
+            if (!monitor || (!monitor.active && (state !== 'booked' || monitor.state === 'booked')
+                && (!monitor.state || ['booked','expired','stopped','abandoned'].includes(monitor.state)))) return false;
+            this.db.prepare('UPDATE luxmed_monitorings SET active=0 WHERE id=?').run(monitoringId);
+            this.db.prepare(`INSERT INTO luxmed_smart_monitors(monitoring_id,user_id,state,status) VALUES (?,?,?,?)
+                ON CONFLICT(monitoring_id) DO UPDATE SET state=excluded.state,status=excluded.status`)
+                .run(monitoringId, monitor.user_id, state, reasonRu);
+            const attempt = state === 'booked' ? this.db.prepare(`SELECT id,state FROM luxmed_booking_attempts
+                WHERE monitoring_id=? AND state IN ('succeeded','cancelled') ORDER BY created_at DESC LIMIT 1`).get(monitoringId) as
+                { id: string; state: string } | undefined : undefined;
+            this.notify(attempt ? `${attempt.state === 'cancelled' ? 'resolved-cancelled' : 'booked'}:${attempt.id}` : `ended:${monitoringId}`, monitor.user_id, reasonRu);
+            recordEvent('luxmed_monitor_ended', 'info', { userId: monitor.user_id, ref: monitoringId, data: { state } });
+            return true;
+        })();
+    }
+    lifecycle(now = Date.now()): string[] {
+        return this.db.transaction(() => {
+            const rows = this.db.prepare(`SELECT m.id,m.service_name,m.date_to,m.created_at,s.state FROM luxmed_monitorings m
+                LEFT JOIN luxmed_smart_monitors s ON s.monitoring_id=m.id
+                WHERE m.active=1 OR s.state IN ('active','waiting','draft','paused')`).all() as
+                { id: string; service_name: string; date_to: string; created_at: string; state: string | null }[];
+            const ended: string[] = [];
+            for (const row of rows) {
+                const end = zonedTime(/^\d{4}-\d{2}-\d{2}$/.test(row.date_to) ? `${row.date_to}T23:59:59.999` : row.date_to);
+                const draftOld = row.state === 'draft' && Date.parse(row.created_at) < now - 7 * 86400000;
+                if (end < now || draftOld) {
+                    const state = draftOld ? 'abandoned' : 'expired';
+                    const reason = draftOld ? `LuxMed: черновик мониторинга "${row.service_name}" закрыт через 7 дней без подтверждения.`
+                        : `⏰ LuxMed мониторинг "${row.service_name}" истёк (период до ${row.date_to}). Деактивирован.`;
+                    if (this.endMonitor(row.id, state, reason)) ended.push(`${row.id}: ${state}`);
+                }
+            }
+            return ended;
+        })();
+    }
+    workAccounts(): number[] {
+        return (this.db.prepare(`SELECT account_id FROM luxmed_monitorings WHERE active=1
+            UNION SELECT account_id FROM luxmed_booking_attempts WHERE state IN ('pending','unknown')
+            UNION SELECT account_id FROM luxmed_booking_attempts WHERE state IN ('succeeded','cancelled') AND reservation_id IS NOT NULL AND acknowledged_at IS NULL
+            UNION SELECT account_id FROM luxmed_cancellation_reviews`).all() as { account_id: number }[]).map(r => r.account_id);
+    }
+    pollDue(accountId: number, operation: string, intervalMs: number): boolean {
+        return this.db.prepare(`INSERT INTO luxmed_poll_budget(account_id,operation,next_at) VALUES (?,?,?)
+            ON CONFLICT(account_id,operation) DO UPDATE SET next_at=excluded.next_at WHERE next_at<=?`)
+            .run(accountId, operation, Date.now() + intervalMs, Date.now()).changes === 1;
+    }
+    cancellationReview(accountId: number, reservationId: number, startAt: number, open: boolean): void {
+        if (open) this.db.prepare(`INSERT OR IGNORE INTO luxmed_cancellation_reviews(account_id,reservation_id,start_at,opened_at)
+            VALUES (?,?,?,?)`).run(accountId, reservationId, startAt, Date.now());
+        else this.db.prepare('DELETE FROM luxmed_cancellation_reviews WHERE account_id=? AND reservation_id=? AND start_at=?')
+            .run(accountId, reservationId, startAt);
+    }
+    authError(accountId: number): boolean {
+        return !!this.db.prepare("SELECT 1 FROM luxmed_account_health WHERE account_id=? AND state='auth_error'").get(accountId);
+    }
+    portalHealth(accountId: number, errorCode?: string, authFailure = false): void {
+        this.db.transaction(() => {
+            const now = new Date(Date.now()).toISOString();
+            this.db.prepare(`INSERT INTO luxmed_account_health(account_id,state,last_ok_at,last_error_at,last_error,failures)
+                VALUES (?,?,?,?,?,?) ON CONFLICT(account_id) DO UPDATE SET
+                state=CASE WHEN state='auth_error' AND excluded.state='error' THEN state ELSE excluded.state END,
+                last_ok_at=COALESCE(excluded.last_ok_at,last_ok_at),last_error_at=COALESCE(excluded.last_error_at,last_error_at),
+                last_error=COALESCE(excluded.last_error,last_error),failures=CASE WHEN excluded.failures=0 THEN 0 ELSE failures+1 END`)
+                .run(accountId, authFailure ? 'auth_error' : errorCode ? 'error' : 'ok', errorCode ? null : now,
+                    errorCode ? now : null, errorCode || null, errorCode ? 1 : 0);
+            if (authFailure) {
+                this.db.prepare(`UPDATE luxmed_smart_monitors SET state='waiting',status='Ошибка авторизации LuxMed. Обнови логин и пароль. Мониторинг ждёт.'
+                    WHERE state='active' AND monitoring_id IN (SELECT id FROM luxmed_monitorings WHERE account_id=? AND active=1)`).run(accountId);
+            }
+            else if (!errorCode) this.db.prepare(`UPDATE luxmed_smart_monitors SET state='active',next_check=0,status='Авторизация LuxMed восстановлена. Мониторинг продолжен.'
+                WHERE state='waiting' AND monitoring_id IN (SELECT id FROM luxmed_monitorings WHERE account_id=? AND active=1)`).run(accountId);
+        })();
+    }
+    monitorFailure(monitorId: string, message: string, intervalMs: number, retryAfterMs = 0): void {
+        const failures = (this.enrollment(monitorId)?.failures || 0) + 1;
+        const delay = Math.max(Math.min(3600000, intervalMs * 2 ** Math.min(failures, 10)), retryAfterMs);
+        this.db.prepare('UPDATE luxmed_smart_monitors SET status=?,failures=?,next_check=MAX(next_check,?) WHERE monitoring_id=?')
+            .run(message, failures, Date.now() + delay, monitorId);
+        const row = this.enrollment(monitorId);
+        if (row && failures === 5) this.notify(`failures:${monitorId}`, row.user_id,
+            '⚠️ LuxMed: мониторинг не удалось проверить 5 раз подряд. Повторю позже. Проверь статус командой /luxmed.');
+    }
+    monitorSuccess(monitorId: string): void {
+        this.db.prepare('UPDATE luxmed_smart_monitors SET failures=0 WHERE monitoring_id=?').run(monitorId);
+        this.db.prepare("DELETE FROM luxmed_notification_outbox WHERE id=? AND delivered_at IS NOT NULL").run(`failures:${monitorId}`);
+    }
+    attemptDue(attempt: BookingAttempt): boolean {
+        const row = this.db.prepare('SELECT next_at FROM luxmed_attempt_retries WHERE attempt_id=?').get(attempt.id) as { next_at: number } | undefined;
+        return Date.now() >= (row?.next_at ?? attempt.updated_at + 5000);
+    }
+    deferAttempt(id: string): void {
+        const row = this.db.prepare('SELECT retries FROM luxmed_attempt_retries WHERE attempt_id=?').get(id) as { retries: number } | undefined;
+        const retries = (row?.retries || 0) + 1;
+        const delay = [5000,30000,120000,600000,1800000][retries] ?? 3600000;
+        this.db.prepare('INSERT OR REPLACE INTO luxmed_attempt_retries(attempt_id,retries,next_at) VALUES (?,?,?)').run(id, retries, Date.now() + delay);
+    }
     policy(userId: number): SavedPolicy | null {
         const row = this.db.prepare('SELECT * FROM luxmed_availability WHERE user_id=?').get(userId) as any;
         return row ? { userId, revision: row.revision, policy: JSON.parse(row.policy), state: row.state, holdToken: row.hold_token } : null;
@@ -510,18 +610,16 @@ export class SmartBookingStore {
                 this.db.prepare("UPDATE luxmed_booking_attempts SET state='cancelled',reservation_id=?,updated_at=? WHERE id=?")
                     .run(reservationId, Date.now(), id);
                 if (attempt.monitoring_id) {
-                    this.db.prepare('UPDATE luxmed_monitorings SET active=0 WHERE id=? AND user_id=?').run(attempt.monitoring_id, attempt.user_id);
-                    this.status(attempt.monitoring_id, 'Booked and then cancelled');
+                    this.endMonitor(attempt.monitoring_id, 'booked', `бронь LuxMed ${reservationId} была создана и потом отменена. новую попытку автозапись не отправляла.`);
                 }
-                this.notify(`resolved-cancelled:${id}`, attempt.user_id,
+                if (!attempt.monitoring_id) this.notify(`resolved-cancelled:${id}`, attempt.user_id,
                     `бронь LuxMed ${reservationId} была создана и потом отменена. новую попытку автозапись не отправляла.`);
                 return;
             }
             this.db.prepare("UPDATE luxmed_booking_attempts SET state='succeeded',reservation_id=?,updated_at=? WHERE id=?").run(reservationId, Date.now(), id);
             this.db.prepare('INSERT OR REPLACE INTO luxmed_booking_blocks(attempt_id,user_id,reservation_id,value) VALUES (?,?,?,?)').run(id, attempt.user_id, reservationId, JSON.stringify(block));
             if (attempt.monitoring_id) {
-                this.db.prepare('UPDATE luxmed_monitorings SET active=0 WHERE id=? AND user_id=?').run(attempt.monitoring_id, attempt.user_id);
-                this.status(attempt.monitoring_id, 'Booked');
+                if (this.endMonitor(attempt.monitoring_id, 'booked', message)) return;
             }
             this.notify(`booked:${id}`, attempt.user_id, message);
         })();

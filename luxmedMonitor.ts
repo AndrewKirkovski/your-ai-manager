@@ -1,6 +1,6 @@
 /**
  * LuxMed appointment monitoring loop.
- * Schedules smart searches every 30 seconds and legacy searches every 10 minutes,
+ * Schedules searches every 10 to 15 minutes within each account's polling budget,
  * applies client-side filters (clinic list, doctor list, english-speaking),
  * and auto-books or notifies the user.
  */
@@ -8,21 +8,24 @@
 import TelegramBot from 'node-telegram-bot-api';
 import {
     luxmedSearchSlots, luxmedBookSlot, luxmedGetDoctors,
-    luxmedGetCities, LuxmedApiError, LuxmedTerm,
+    luxmedGetCities, LuxmedApiError, LuxmedTerm, isLuxmedAuthFailure,
 } from './luxmedAdapter';
 import {
     getActiveLuxmedMonitorings, updateLuxmedMonitoringLastCheck,
     deactivateLuxmedMonitoring, LuxmedMonitoringConfig, getUserAddress,
     getLuxmedClinicByName, saveLuxmedClinic, getLuxmedPreferences,
     getLuxmedAccountId,
+    getBotState, setBotState,
 } from './userStore';
 import { geocode, getDistanceMatrix, isGoogleMapsConfigured } from './googleMapsService';
 import { safeSend, escapeHtml } from './telegramFormat';
 import { smartStore } from './luxmedSmartStore';
-import { smartBooking, monitorReservationCoverage } from './luxmedSmartBooking';
+import { smartBooking } from './luxmedSmartBooking';
 import { zonedTime } from './luxmedAvailability';
 import { recordEvent } from './eventLog';
 import { proactiveBlock } from './deliveryPolicy';
+import { notifyOwner } from './ownerAlerts';
+import { luxmedUsage } from './luxmedUsage';
 
 let botInstance: TelegramBot | null = null;
 
@@ -35,7 +38,6 @@ const englishDoctorCache = new Map<string, {ids:Set<number>;expires:number}>();
 
 // Track monitorings that already notified about auto-book failure (avoid spam every 10 min)
 const autobookFailureNotified = new Set<string>();
-const sidecarFailureNotified = new Set<string>();
 
 async function getEnglishDoctorIds(accountId: number, cityId: number, serviceId: number): Promise<Set<number> | null> {
     const key = `${accountId}:${cityId}:${serviceId}`;
@@ -193,25 +195,19 @@ export function smartMonitorIntervalMs(random: () => number = Math.random): numb
 
 async function processMonitoring(config: LuxmedMonitoringConfig, search:typeof luxmedSearchSlots = luxmedSearchSlots,
     intervalMs = smartMonitorIntervalMs()): Promise<void> {
-    const smart=smartStore.enrollment(config.id);
-    if(smart&&smart.state!=='active')return;
+    const enrollment=smartStore.enrollment(config.id);
+    if(enrollment&&!['active','waiting'].includes(enrollment.state))return;
+    const smart=enrollment?.desired_autobook != null ? enrollment : null;
     if (getLuxmedAccountId(config.userId) !== config.accountId) {
-        deactivateLuxmedMonitoring(config.id, config.userId);
-        if (smart) smartStore.status(config.id, 'LuxMed account changed; create and confirm a new monitor');
+        smartStore.endMonitor(config.id, 'stopped', 'LuxMed: аккаунт изменился. Создай и подтверди новый мониторинг.');
         return;
     }
     // Check if monitoring date range is still valid
     const now = new Date(Date.now());
-    const dateTo = new Date(zonedTime(/^\d{4}-\d{2}-\d{2}$/.test(config.dateTo)?`${config.dateTo}T23:59:59`:config.dateTo));
+    const dateTo = new Date(zonedTime(/^\d{4}-\d{2}-\d{2}$/.test(config.dateTo)?`${config.dateTo}T23:59:59.999`:config.dateTo));
     if (Number.isNaN(dateTo.getTime()) || dateTo < now) {
-        deactivateLuxmedMonitoring(config.id, config.userId);
+        smartStore.endMonitor(config.id, 'expired', `⏰ LuxMed мониторинг "${config.serviceName}" истёк (период до ${config.dateTo}). Деактивирован.`);
         autobookFailureNotified.delete(config.id);
-        sidecarFailureNotified.delete(config.id);
-        if (botInstance) {
-            safeSend(botInstance, config.userId,
-                `⏰ LuxMed мониторинг "${config.serviceName}" истёк (период до ${config.dateTo}). Деактивирован.`
-            ).catch(err => console.error(`[LuxMed Monitor] ${config.id}: notification send failed:`, err instanceof Error ? err.message : err));
-        }
         return;
     }
 
@@ -222,7 +218,6 @@ async function processMonitoring(config: LuxmedMonitoringConfig, search:typeof l
             if(!policy||policy.state!=='confirmed'||policy.holdToken){smartStore.status(config.id,'Availability needs review or confirmation');return;}
             const issue=await smartBooking.readiness();if(issue){smartStore.status(config.id,issue);return;}
             if(config.autobook){const legacy=await smartBooking.legacyMonitorIssue(config.accountId);if(legacy){smartStore.status(config.id,legacy);return;}}
-            await smartBooking.refreshReservations(config.accountId, monitorReservationCoverage(config));
         }
         const terms = await search(config.accountId, {
             cityId: config.cityId,
@@ -239,16 +234,12 @@ async function processMonitoring(config: LuxmedMonitoringConfig, search:typeof l
             smartStore.status(config.id,result.message);
             if(result.state==='retryable_failure') {
                 recordEvent('luxmed_monitor_failed', 'warn', { userId: config.userId, ref: config.id, data: { operation: 'smart_booking', error: result.message } });
-                const failures=(smartStore.enrollment(config.id)?.failures||0)+1;
-                smartStore.db.prepare(`UPDATE luxmed_smart_monitors SET status=?,failures=?,next_check=MAX(next_check,?) WHERE user_id=? AND state='active'
-                    AND monitoring_id IN (SELECT id FROM luxmed_monitorings WHERE account_id=? AND user_id=? AND active=1)`)
-                    .run(result.message,failures,Date.now()+intervalMs,config.userId,config.accountId,config.userId);
+                smartStore.monitorFailure(config.id, result.message, intervalMs);
                 return;
             }
-            smartStore.db.prepare('UPDATE luxmed_smart_monitors SET failures=0 WHERE monitoring_id=?').run(config.id);
+            smartStore.monitorSuccess(config.id);
             return;
         }
-        sidecarFailureNotified.delete(config.id);
         console.log(`[LuxMed Monitor] ${config.id}: ${terms.length} raw slots for "${config.serviceName}"`);
 
         if (terms.length === 0) return;
@@ -274,17 +265,12 @@ async function processMonitoring(config: LuxmedMonitoringConfig, search:typeof l
             const best = filtered[0];
             try {
                 if (getLuxmedAccountId(config.userId) !== config.accountId) {
-                    deactivateLuxmedMonitoring(config.id, config.userId);
+                    smartStore.endMonitor(config.id, 'stopped', 'LuxMed: аккаунт изменился. Создай и подтверди новый мониторинг.');
                     return;
                 }
                 await luxmedBookSlot(config.accountId, best, config.cityId, config.rebookIfExists);
-                deactivateLuxmedMonitoring(config.id, config.userId);
+                smartStore.endMonitor(config.id, 'booked', `✅ LuxMed: Записал автоматически!\n\n${formatTermForNotification(best)}\n\nСервис: ${config.serviceName}`);
                 autobookFailureNotified.delete(config.id);
-
-                if (botInstance) {
-                    const msg = `✅ LuxMed: Записал автоматически!\n\n${formatTermForNotification(best)}\n\nСервис: ${config.serviceName}`;
-                    safeSend(botInstance, config.userId, msg).catch(err => console.error(`[LuxMed Monitor] ${config.id}: notification send failed:`, err instanceof Error ? err.message : err));
-                }
             } catch (err) {
                 const errMsg = err instanceof Error ? err.message : String(err);
                 recordEvent('luxmed_monitor_failed', 'error', { userId: config.userId, ref: config.id, data: { operation: 'autobook', error: errMsg } });
@@ -320,34 +306,25 @@ async function processMonitoring(config: LuxmedMonitoringConfig, search:typeof l
             }
         }
     } catch (err) {
+        if (err instanceof LuxmedApiError && err.code === 'SEARCH_BUDGET') {
+            if (smart) smartStore.db.prepare('UPDATE luxmed_smart_monitors SET next_check=?,status=? WHERE monitoring_id=?')
+                .run(Date.now() + 120000, 'Проверяю период поиска с учётом лимита LuxMed.', config.id);
+            return;
+        }
         const errMsg = err instanceof Error ? err.message : String(err);
         recordEvent('luxmed_monitor_failed', 'error', { userId: config.userId, ref: config.id, data: { operation: 'monitor', error: errMsg } });
         if(smart) {
-            const failures=(smartStore.enrollment(config.id)?.failures||0)+1;
-            const delay=Math.max(intervalMs,err instanceof LuxmedApiError&&Number.isFinite(err.retryAfterMs)?err.retryAfterMs!:0);
-            smartStore.db.prepare('UPDATE luxmed_smart_monitors SET status=?,failures=?,next_check=MAX(next_check,?) WHERE monitoring_id=?').run(errMsg,failures,Date.now()+delay,config.id);
+            smartStore.monitorFailure(config.id, 'Не удалось проверить LuxMed. Повторю позже.', intervalMs,
+                err instanceof LuxmedApiError&&Number.isFinite(err.retryAfterMs)?err.retryAfterMs!:0);
         }
         console.error(`[LuxMed Monitor] ${config.id}: Error checking "${config.serviceName}": ${errMsg}`);
-        // If auth error, notify user and deactivate
-        const sidecarFailure = err instanceof LuxmedApiError && ['CLIENT_OUTDATED', 'SIDECAR_PRE_DISPATCH', 'SIDECAR_UNAVAILABLE', 'SIDECAR_TIMEOUT', 'SIDECAR_INVALID_RESPONSE'].includes(err.code);
         const confirmedIncompatibility = err instanceof LuxmedApiError && err.code === 'CLIENT_OUTDATED';
-        const authFailure = errMsg.includes('Invalid login') || errMsg.includes('password');
-        if (confirmedIncompatibility || authFailure) {
-            deactivateLuxmedMonitoring(config.id, config.userId);
+        if (isLuxmedAuthFailure(err)) {
+            smartStore.pollDue(config.accountId, 'auth_probe', 3600000);
+            smartStore.status(config.id, 'Ошибка авторизации LuxMed. Обнови логин и пароль. Мониторинг ждёт.');
+        } else if (confirmedIncompatibility) {
+            smartStore.endMonitor(config.id, 'stopped', `❌ LuxMed: Версия клиента устарела. Мониторинг "${config.serviceName}" деактивирован; обнови sidecar и запусти мониторинг заново.`);
             autobookFailureNotified.delete(config.id);
-            sidecarFailureNotified.delete(config.id);
-            if (botInstance) {
-                safeSend(botInstance, config.userId,
-                    confirmedIncompatibility
-                        ? `❌ LuxMed: Версия клиента устарела. Мониторинг "${config.serviceName}" деактивирован; обнови sidecar и запусти мониторинг заново.`
-                        : `❌ LuxMed: Ошибка авторизации. Мониторинг "${config.serviceName}" деактивирован. Обнови логин/пароль.`
-                ).catch(err => console.error(`[LuxMed Monitor] ${config.id}: notification send failed:`, err instanceof Error ? err.message : err));
-            }
-        } else if (sidecarFailure && botInstance && !sidecarFailureNotified.has(config.id)) {
-            sidecarFailureNotified.add(config.id);
-            safeSend(botInstance, config.userId,
-                `⚠️ LuxMed: sidecar временно недоступен. Мониторинг "${config.serviceName}" останется активным и повторит попытку.`
-            ).catch(notificationError => console.error(`[LuxMed Monitor] ${config.id}: notification send failed:`, notificationError instanceof Error ? notificationError.message : notificationError));
         }
     }
 }
@@ -356,33 +333,63 @@ async function processMonitoring(config: LuxmedMonitoringConfig, search:typeof l
 const runningAccounts=new Set<number>();
 const lastAccountMonitor=new Map<number,string>();
 const recentSearches=new Map<string,{started:number;result:Promise<LuxmedTerm[]>}>();
+const searchWindows = new Map<string, { started: number; values: Map<string, LuxmedTerm[]> }>();
 export async function runLuxmedMonitoringCycle(): Promise<void> {
-    void smartBooking.reconcile().catch(error => recordEvent('luxmed_monitor_failed', 'error', { data: { operation: 'reconcile', error: String(error) } }));
+    const ended = smartStore.lifecycle();
+    if (ended.length > 1) await notifyOwner('luxmed_lifecycle', `LuxMed: закрыты мониторинги (${ended.length}):\n${ended.join('\n')}`, 0);
+    luxmedUsage.flush();
+    const day = new Date(Date.now()).toISOString().slice(0, 10);
+    if (getBotState('luxmed_usage_pruned') !== day) {
+        luxmedUsage.prune();
+        setBotState('luxmed_usage_pruned', day);
+    }
+    if(botInstance)await smartStore.deliver((userId,message)=>safeSend(botInstance!,userId,message), userId => proactiveBlock(userId) === null);
+    await smartBooking.reconcile().catch(error => recordEvent('luxmed_monitor_failed', 'error', { data: { operation: 'reconcile', error: String(error) } }));
+    if (!smartStore.workAccounts().length) return;
     const activeConfigs = getActiveLuxmedMonitorings();
-    void smartBooking.refreshActiveReservations(activeConfigs).catch(error => {
+    await smartBooking.refreshActiveReservations(activeConfigs.filter(config => !smartStore.authError(config.accountId))).catch(error => {
         recordEvent('luxmed_monitor_failed', 'warn', { data: { operation: 'refresh_reservations', error: String(error) } });
         console.warn('[LuxMed smart] Periodic reservation refresh deferred', error);
     });
-    if(botInstance)await smartStore.deliver((userId,message)=>safeSend(botInstance!,userId,message), userId => proactiveBlock(userId) === null);
     const groups=new Map<number,LuxmedMonitoringConfig[]>();
     for(const config of activeConfigs) {
         const smart=smartStore.enrollment(config.id);
-        if(smart ? smart.state!=='active'||smart.next_check>Date.now() : config.lastCheck&&Date.now()-Date.parse(config.lastCheck)<600000)continue;
+        if(smart ? !['active','waiting'].includes(smart.state)||smart.next_check>Date.now() : config.lastCheck&&Date.now()-Date.parse(config.lastCheck)<600000)continue;
         const group=groups.get(config.accountId)||[];group.push(config);groups.set(config.accountId,group);
     }
     await Promise.all([...groups].map(async([accountId,configs])=>{
         if(runningAccounts.has(accountId))return;
+        if(smartStore.authError(accountId) && !smartStore.pollDue(accountId, 'auth_probe', 3600000))return;
         runningAccounts.add(accountId);
         const last=lastAccountMonitor.get(accountId);
         if(last){const index=configs.findIndex(c=>c.id===last);configs.push(...configs.splice(0,index+1));}
-        const search:typeof luxmedSearchSlots=(id,params)=>{
+        const search:typeof luxmedSearchSlots=async(id,params)=>{
             const key=JSON.stringify([id,params]);
             let pending=recentSearches.get(key);
             if(!pending||Date.now()-pending.started>=30000){
+                let scan = searchWindows.get(key);
+                if (!scan || Date.now() - scan.started > 3600000) {
+                    scan = { started: Date.now(), values: new Map() };
+                    searchWindows.set(key, scan);
+                    if (searchWindows.size > 1000) searchWindows.delete(searchWindows.keys().next().value!);
+                }
                 const started=Date.now(),pollGapMs=pending?started-pending.started:null;
-                const result=luxmedSearchSlots(id,params).then(terms=>{
+                const result=luxmedSearchSlots(id,params, async window => {
+                    const windowKey = JSON.stringify(window);
+                    const cached = scan!.values.get(windowKey);
+                    if (cached) return cached;
+                    if (!smartStore.pollDue(id, 'search', 120000)) throw new LuxmedApiError('Search budget', 'SEARCH_BUDGET');
+                    const terms = await luxmedSearchSlots(id, window);
+                    scan!.values.set(windowKey, terms);
+                    return terms;
+                }).then(terms=>{
+                    searchWindows.delete(key);
                     console.log('[LuxMed monitor] Search timing',{accountId:id,pollGapMs,searchMs:Date.now()-started,slots:terms.length});
                     return terms;
+                }).catch(error => {
+                    recentSearches.delete(key);
+                    if (!(error instanceof LuxmedApiError) || error.code !== 'SEARCH_BUDGET') searchWindows.delete(key);
+                    throw error;
                 });
                 pending={started,result};recentSearches.set(key,pending);
                 if(recentSearches.size>1000)recentSearches.delete(recentSearches.keys().next().value!);
@@ -393,12 +400,13 @@ export async function runLuxmedMonitoringCycle(): Promise<void> {
             for(const config of configs) {
                 const started=Date.now();
                 const smart=smartStore.enrollment(config.id);
-                if(smart&&(smart.state!=='active'||smart.next_check>started))continue;
+                if(smart&&(!['active','waiting'].includes(smart.state)||smart.next_check>started))continue;
                 const intervalMs=smart ? smartMonitorIntervalMs() : 600000;
                 if(smart)smartStore.db.prepare('UPDATE luxmed_smart_monitors SET next_check=? WHERE monitoring_id=?').run(started+intervalMs,config.id);
                 if(config.lastCheck)console.log('[LuxMed monitor] Time since previous result',{monitorId:config.id,sinceResultMs:started-Date.parse(config.lastCheck)});
                 await processMonitoring(config,search,intervalMs);
                 lastAccountMonitor.set(accountId,config.id);
+                if(smartStore.authError(accountId))break;
             }
         }finally{runningAccounts.delete(accountId);}
     }));
