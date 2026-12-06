@@ -9,6 +9,7 @@ import {classifyProviderError, isAbortLikeError} from './providerErrors';
 import type {ProviderErrorKind} from './providerErrors';
 import {isProviderDown, providerDownKind, PROVIDER_DOWN_REPLY} from './providerHealth';
 import {recordEvent} from './eventLog';
+import {proactiveBlock} from './deliveryPolicy';
 export {classifyProviderError} from './providerErrors';
 
 export interface AIStreamOptions {
@@ -363,7 +364,7 @@ export class AIService {
             if ((options.addUserToHistory ?? true) && options.userMessage) {
                 await addMessageToHistory(options.userId, 'user', stripSystemTags(options.userMessage));
             }
-            const sent = await safeSend(options.bot, options.userId, PROVIDER_DOWN_REPLY);
+            const sent = await safeSend(options.bot, options.userId, PROVIDER_DOWN_REPLY, undefined, {proactive: options.proactive});
             if (sent) options.onTextDelivered?.();
             return {message: PROVIDER_DOWN_REPLY, rawResponse: PROVIDER_DOWN_REPLY};
         }
@@ -456,7 +457,7 @@ export class AIService {
         // Below the budget block so these also cover the forced re-run above.
         if (result.emptyReason === 'aborted') return result;
         if (result.refused) {
-            await safeSend(options.bot, options.userId, REFUSAL_LINE);
+            await safeSend(options.bot, options.userId, REFUSAL_LINE, undefined, {proactive: options.proactive});
             return { ...result, message: REFUSAL_LINE, rawResponse: REFUSAL_LINE };
         }
 
@@ -473,12 +474,12 @@ export class AIService {
                 // ack is the honest floor here.
                 console.warn(`🔇→🗣 ${options.userId}: tool-only turn with no text — sending ack`);
                 recordEvent('ai_fallback', 'warn', {userId: options.userId, data: {reason: 'tool_only'}});
-                await safeSend(options.bot, options.userId, TOOL_ONLY_ACK);
+                await safeSend(options.bot, options.userId, TOOL_ONLY_ACK, undefined, {proactive: options.proactive});
                 return { ...result, message: TOOL_ONLY_ACK, rawResponse: TOOL_ONLY_ACK };
             }
             console.error(`🚨 ${options.userId}: turn delivered nothing to the user — sending fallback`);
             recordEvent('ai_fallback', 'warn', {userId: options.userId, data: {reason: 'no_output'}});
-            await safeSend(options.bot, options.userId, NO_OUTPUT_FALLBACK);
+            await safeSend(options.bot, options.userId, NO_OUTPUT_FALLBACK, undefined, {proactive: options.proactive});
             return { ...result, message: NO_OUTPUT_FALLBACK, rawResponse: NO_OUTPUT_FALLBACK };
         }
 
@@ -516,7 +517,7 @@ export class AIService {
         recordEvent('ai_budget_ask', 'info', {userId: options.userId, data: {hadPartial}});
         await setTokenConsentPending(options.userId)
             .catch(err => console.warn('[budget] setTokenConsentPending failed:', err instanceof Error ? err.message : err));
-        await safeSend(options.bot, options.userId, hadPartial ? ASK_MORE_AFTER_PARTIAL : ASK_MORE_AFTER_NOTHING);
+        await safeSend(options.bot, options.userId, hadPartial ? ASK_MORE_AFTER_PARTIAL : ASK_MORE_AFTER_NOTHING, undefined, {proactive: options.proactive});
     }
 
     /**
@@ -578,7 +579,7 @@ export class AIService {
 
             // Function to update Telegram message during streaming
             async function updateTelegramMessage(isFinal = false) {
-                if (!shouldUpdateTelegram) return;
+                if (!shouldUpdateTelegram || (options.proactive && proactiveBlock(userId))) return;
                 try {
                     const stripped = stripInternalMarkers(aiResponseAccumulated).trim();
                     const contentToSend = isFinal ? stripped : stripped + ' ...';
@@ -600,7 +601,7 @@ export class AIService {
                         // Flipping early means: once we've decided to push visible text, we
                         // commit to finishing this reply.
                         try { options.onTextStreamed?.(); } catch (e) { /* listener bug shouldn't kill stream */ }
-                        const sentMessage = await safeSend(bot, userId, contentToSend);
+                        const sentMessage = await safeSend(bot, userId, contentToSend, undefined, {proactive: options.proactive});
                         if (sentMessage) {
                             messageId = sentMessage.message_id;
                             lastSentContent = aiResponseAccumulated;
@@ -627,7 +628,7 @@ export class AIService {
                                 chat_id: userId,
                                 message_id: messageId,
                             });
-                            await safeSend(bot, userId, rest);
+                            await safeSend(bot, userId, rest, undefined, {proactive: options.proactive});
                         } else {
                             await safeEdit(bot, contentToSend, {
                                 chat_id: userId,
@@ -1213,7 +1214,7 @@ export class AIService {
                 : kind === 'transient' ? AI_ERROR_TRANSIENT
                 : AI_ERROR_INTERNAL;
             recordEvent('ai_fallback', 'warn', {userId, data: {purpose: options.purpose ?? 'reply', model, reason: 'provider_error', kind}});
-            await safeSend(bot, userId, userText);
+            await safeSend(bot, userId, userText, undefined, {proactive: options.proactive});
             // Signal confirmed delivery UP the recursion. A tool-first turn
             // whose depth-0 text is empty returns that empty string as its
             // `message`, so without this the top-level never-silent floor would

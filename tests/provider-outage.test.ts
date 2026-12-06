@@ -170,6 +170,7 @@ test('the real minute tick leaves due tasks untouched while the provider is down
         routineTickRunning: false, proactiveBlock: () => null, isProviderDown, alertProviderDown,
         getCurrentTime: () => DateTime.fromMillis(NOW),
         getAllUsers: async () => [(await getUser(userId))!],
+        getAllTasks: (await import('../userStore.ts')).getAllTasks,
         enqueuePerUser: async () => { queued++; }, updateUserTask,
     });
     await tick();

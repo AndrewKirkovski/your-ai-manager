@@ -2,7 +2,8 @@ import TelegramBot from 'node-telegram-bot-api';
 import { marked } from 'marked';
 import sanitizeHtml from 'sanitize-html';
 import { getAllAnalyzedCustomEmojis, getAllSendableStickers, type StickerCacheEntry } from './userStore';
-import { noteDeliveryError } from './deliveryPolicy';
+import { noteDeliveryError, proactiveBlock } from './deliveryPolicy';
+import { recordEvent } from './eventLog';
 
 /** Tags whose content must NEVER reach the user (sanitize-html strips tag + children).
  * htmlparser2 auto-closes unclosed tags at end-of-input, so partial chunks mid-stream
@@ -418,7 +419,14 @@ export async function safeSend(
     chatId: number | string,
     text: string,
     opts?: SendOpts,
+    meta?: { proactive?: boolean },
 ): Promise<TelegramBot.Message | null> {
+    const suppressed = () => {
+        const reason = meta?.proactive ? proactiveBlock(Number(chatId)) : null;
+        if (reason) recordEvent('send_suppressed', 'info', { userId: Number(chatId), data: { reason } });
+        return !!reason;
+    };
+    if (suppressed()) return null;
     const finalText = (!opts || !('parse_mode' in opts)) ? mdToTelegramHtml(text) : text;
     const finalOpts: SendOpts = { parse_mode: 'HTML', ...opts };
     // Split at 4096-char boundary. Each chunk goes through the same fallback
@@ -427,6 +435,7 @@ export async function safeSend(
         const chunks = splitForTelegram(finalText);
         let last: TelegramBot.Message | null = null;
         for (const chunk of chunks) {
+            if (suppressed()) return null;
             try {
                 last = await bot.sendMessage(chatId, chunk, finalOpts);
             } catch (err) {
@@ -434,7 +443,7 @@ export async function safeSend(
                 const msg = err instanceof Error ? err.message : String(err);
                 console.error('[telegramFormat] chunked sendMessage failed:', msg);
                 if (finalOpts.parse_mode && msg.includes("can't parse entities")) {
-                    try { last = await bot.sendMessage(chatId, chunk); }
+                    try { if (suppressed()) return null; last = await bot.sendMessage(chatId, chunk); }
                     catch (retryErr) { if (await noteDeliveryError(chatId, retryErr)) return null; }
                 }
             }
@@ -451,6 +460,7 @@ export async function safeSend(
             try {
                 // Fallback uses the PRE-conversion `text`, not the HTML finalText,
                 // so users don't see raw <tg-emoji>/<b> tags when HTML parsing fails.
+                if (suppressed()) return null;
                 return await bot.sendMessage(chatId, text);
             } catch (retryErr) {
                 await noteDeliveryError(chatId, retryErr);

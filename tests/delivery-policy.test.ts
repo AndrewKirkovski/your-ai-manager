@@ -69,6 +69,7 @@ test('message ingress clears reachability and unanswered pings before the slash 
     await markUnreachable(130, 'blocked');
     const handler = callback('bot.on', 'message', {
         isAllowedUser: () => true, noteInbound: store.noteInbound, slashMessageNeedsIngressHold: () => false,
+        isSilencePhrase: () => false, setProactiveSilence: store.setProactiveSilence,
     });
     handler({ from: { id: 130 }, chat: { id: 130 }, text: '/tasks' });
     assert.equal(proactiveBlock(130), null);
@@ -172,17 +173,20 @@ test('owner alert interval also limits temporary send failures', async () => {
     } finally { delete process.env.OWNER_USER_ID; }
 });
 
-test('minute tick sends nothing to unreachable users and preserves their tasks and routines', async () => {
+test('minute tick holds unreachable tasks and records the skipped routine slot', async () => {
     await user(170);
     await store.addUserRoutine(170, { id: 'routine', name: 'routine', cron: '* * * * *', defaultAnnoyance: 'low', requiresAction: true, isActive: true, stats: { completed: 0, failed: 0 }, createdAt: new Date() });
     await store.addUserTask(170, { id: 'due', name: 'due', requiresAction: true, status: 'pending', annoyance: 'low', pingAt: new Date(Date.now() - 60000), postponeCount: 0, createdAt: new Date() });
     const beforeTasks = db.prepare('SELECT * FROM tasks WHERE user_id=170').all();
-    const beforeRoutines = db.prepare('SELECT * FROM routines WHERE user_id=170').all();
+    const { fireDueRoutine } = await import('../routineSchedule.ts');
+    const { settleRemindedTask } = await import('../tools.tasks.ts');
+    let now = DateTime.now();
     await markUnreachable(170, 'blocked');
     let queued = 0;
     const { bot, sent } = fakeBot();
     const tick = callback('cron.schedule', '* * * * *', {
-        routineTickRunning: false, proactiveBlock, getCurrentTime: () => DateTime.now(),
+        routineTickRunning: false, proactiveBlock, getCurrentTime: () => now,
+        fireDueRoutine, getAllTasks: store.getAllTasks, settleRemindedTask,
         alertProviderDown: async () => {}, isProviderDown: () => false,
         getAllUsers: async () => [await store.getUser(170)], CronExpressionParser,
         textify: (s: string) => s, generateShortId: store.generateShortId, addUserTask: store.addUserTask,
@@ -192,10 +196,14 @@ test('minute tick sends nothing to unreachable users and preserves their tasks a
     await tick();
     assert.equal(queued, 0); assert.equal(sent.length, 0);
     assert.deepEqual(db.prepare('SELECT * FROM tasks WHERE user_id=170').all(), beforeTasks);
-    assert.deepEqual(db.prepare('SELECT * FROM routines WHERE user_id=170').all(), beforeRoutines);
+    assert.ok((await store.getRoutine(170, 'routine'))?.lastFiredAt);
+    assert.equal((await store.getRoutine(170, 'routine'))?.unansweredStreak, 0);
     store.noteInbound(170);
     await tick();
     assert.equal(queued, 1, 'reachable user resumes proactive work');
+    assert.equal((await store.getAllTasks(170)).length, 1, 'blocked slot is not replayed within the same minute');
+    now = now.plus({minutes: 1});
+    await tick();
     assert.equal((await store.getAllTasks(170)).length, 2, 'routine fires after reachability returns');
 });
 

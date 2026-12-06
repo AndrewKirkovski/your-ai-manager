@@ -19,7 +19,8 @@ import {
     getRoutine,
     Routine,
     updateUserRoutine,
-    removeUserRoutine
+    removeUserRoutine,
+    cancelOpenRoutineTasks
 } from "./userStore";
 
 export const AddRoutine: Tool = {
@@ -157,6 +158,8 @@ export const UpdateRoutine: Tool = {
             if (args.requires_action !== undefined) routine.requiresAction = args.requires_action;
             if (args.is_active !== undefined) routine.isActive = args.is_active;
         });
+
+        if (args.is_active === false) cancelOpenRoutineTasks(userId, routineId, 'routine_inactive');
 
         // Get the updated routine
         const updatedRoutine = await getRoutine(userId, routineId);

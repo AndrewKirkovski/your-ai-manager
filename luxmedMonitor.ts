@@ -282,7 +282,7 @@ async function processMonitoring(config: LuxmedMonitoringConfig, search:typeof l
                     const slotsText = filtered.slice(0, 5).map((t, i) => `${i + 1}. ${formatTermForNotification(t)}`).join('\n');
                     // errMsg is a raw JS error string (external source), escape to avoid breaking HTML parse.
                     const msg = `⚠️ LuxMed: Нашёл слоты для "${config.serviceName}", но автозапись не удалась (${escapeHtml(errMsg)}).\n\nДоступные слоты:\n${slotsText}\n\nЗапиши вручную через бот. Мониторинг продолжает попытки автозаписи.`;
-                    safeSend(botInstance, config.userId, msg).catch(err => console.error(`[LuxMed Monitor] ${config.id}: notification send failed:`, err instanceof Error ? err.message : err));
+                    safeSend(botInstance, config.userId, msg, undefined, { proactive: true }).catch(err => console.error(`[LuxMed Monitor] ${config.id}: notification send failed:`, err instanceof Error ? err.message : err));
                 }
             }
         } else {
@@ -293,7 +293,7 @@ async function processMonitoring(config: LuxmedMonitoringConfig, search:typeof l
             const slotsText = filtered.slice(0, 5).map((t, i) => `${i + 1}. ${formatTermForNotification(t)}`).join('\n');
             const msg = `🔔 LuxMed: Нашёл ${filtered.length} слот(ов) для "${config.serviceName}"!\n\n${slotsText}${filtered.length > 5 ? `\n... и ещё ${filtered.length - 5}` : ''}\n\nИспользуй LuxmedSearchSlots чтобы найти и записаться.`;
             const sent = botInstance
-                ? await safeSend(botInstance, config.userId, msg).catch(err => {
+                ? await safeSend(botInstance, config.userId, msg, undefined, { proactive: true }).catch(err => {
                     console.error(`[LuxMed Monitor] ${config.id}: slots notification send failed, keeping monitoring active:`, err instanceof Error ? err.message : err);
                     return null;
                 })
@@ -343,7 +343,7 @@ export async function runLuxmedMonitoringCycle(): Promise<void> {
         luxmedUsage.prune();
         setBotState('luxmed_usage_pruned', day);
     }
-    if(botInstance)await smartStore.deliver((userId,message)=>safeSend(botInstance!,userId,message), userId => proactiveBlock(userId) === null);
+    if(botInstance)await smartStore.deliver((userId,message)=>safeSend(botInstance!,userId,message,undefined,{proactive:true}), userId => proactiveBlock(userId) === null);
     await smartBooking.reconcile().catch(error => recordEvent('luxmed_monitor_failed', 'error', { data: { operation: 'reconcile', error: String(error) } }));
     if (!smartStore.workAccounts().length) return;
     const activeConfigs = getActiveLuxmedMonitorings();

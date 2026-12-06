@@ -54,6 +54,7 @@ export function noteInbound(userId: number): void {
         db.prepare('UPDATE users SET unreachable_at=NULL,unreachable_reason=NULL,last_inbound_at=? WHERE user_id=?')
             .run(new Date(Date.now()).toISOString(), userId);
         db.prepare('UPDATE tasks SET unanswered_pings=0 WHERE user_id=?').run(userId);
+        db.prepare('UPDATE routines SET unanswered_streak=0,backoff_until=NULL,last_delivered_at=NULL WHERE user_id=?').run(userId);
     })();
 }
 
@@ -92,6 +93,11 @@ export type Routine = {
     defaultAnnoyance: AnnoyanceLevel;
     requiresAction: boolean;
     isActive: boolean;
+    lastFiredAt?: Date;
+    lastSentSlot?: Date;
+    lastDeliveredAt?: Date;
+    backoffUntil?: Date;
+    unansweredStreak?: number;
     stats: { completed: number; failed: number };
     createdAt: Date;
 };
@@ -144,6 +150,11 @@ interface RoutineRow {
     requires_action: number;
     is_active: number;
     is_deleted: number;
+    last_fired_at: string | null;
+    last_sent_slot: string | null;
+    last_delivered_at: string | null;
+    backoff_until: string | null;
+    unanswered_streak: number;
     stats_completed: number;
     stats_failed: number;
     created_at: string;
@@ -247,6 +258,11 @@ function rowToRoutine(row: RoutineRow): Routine {
         defaultAnnoyance: row.default_annoyance as AnnoyanceLevel,
         requiresAction: !!row.requires_action,
         isActive: !!row.is_active,
+        lastFiredAt: row.last_fired_at ? new Date(row.last_fired_at) : undefined,
+        lastSentSlot: row.last_sent_slot ? new Date(row.last_sent_slot) : undefined,
+        lastDeliveredAt: row.last_delivered_at ? new Date(row.last_delivered_at) : undefined,
+        backoffUntil: row.backoff_until ? new Date(row.backoff_until) : undefined,
+        unansweredStreak: row.unanswered_streak,
         stats: { completed: row.stats_completed, failed: row.stats_failed },
         createdAt: new Date(row.created_at),
     };
@@ -623,10 +639,17 @@ export async function updateUserRoutine(userId: number, routineId: string, updat
 }
 
 export async function removeUserRoutine(userId: number, routineId: string): Promise<void> {
-    stmts.softDeleteRoutine.run(routineId, userId);
+    db.transaction(() => {
+        cancelOpenRoutineTasks(userId, routineId, 'routine_inactive');
+        stmts.softDeleteRoutine.run(routineId, userId);
+    })();
 }
 
 export async function addUserTask(userId: number, task: Task): Promise<void> {
+    insertUserTask(userId, task);
+}
+
+function insertUserTask(userId: number, task: Task): void {
     stmts.insertTask.run({
         id: task.id,
         user_id: userId,
@@ -643,6 +666,82 @@ export async function addUserTask(userId: number, task: Task): Promise<void> {
         unanswered_pings: task.unansweredPings ?? 0,
         closed_reason: task.closedReason ?? null,
     });
+}
+
+export function cancelOpenRoutineTasks(userId: number, routineId: string, reason: string): number {
+    return db.prepare(`UPDATE tasks SET status='cancelled',closed_reason=?
+        WHERE user_id=? AND routine_id=? AND status IN ('pending','needs_replanning')`)
+        .run(reason, userId, routineId).changes;
+}
+
+export function proactiveSilence(userId: number): { silencedAt: string; reason: string | null } | null {
+    const row = db.prepare('SELECT silenced_at,silence_reason FROM users WHERE user_id=?')
+        .get(userId) as { silenced_at: string | null; silence_reason: string | null } | undefined;
+    return row?.silenced_at ? { silencedAt: row.silenced_at, reason: row.silence_reason } : null;
+}
+
+export function setProactiveSilence(userId: number, silent: boolean, reason: string): void {
+    db.transaction(() => {
+        db.prepare('UPDATE users SET silenced_at=?,silence_reason=? WHERE user_id=?')
+            .run(silent ? new Date(Date.now()).toISOString() : null, silent ? reason : null, userId);
+        if (silent) db.prepare(`UPDATE tasks SET status='cancelled',closed_reason='silenced'
+            WHERE user_id=? AND routine_id IS NOT NULL AND status IN ('pending','needs_replanning')`).run(userId);
+    })();
+}
+
+/** Returns null after the first run, including when that run cancelled no tasks. */
+export function cancelInactiveRoutineTasksOnce(): number | null {
+    return db.transaction(() => {
+        const key = 'routine_inactive_cleanup_v1';
+        if (getBotState(key) !== null) return null;
+        const count = db.prepare(`UPDATE tasks SET status='cancelled',closed_reason='routine_inactive'
+            WHERE status IN ('pending','needs_replanning') AND routine_id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM routines r WHERE r.id=tasks.routine_id
+                AND r.user_id=tasks.user_id AND r.is_active=1 AND r.is_deleted=0)`).run().changes;
+        setBotState(key, String(count));
+        return count;
+    })();
+}
+
+/** Claim, back off and create atomically, including across process restarts. */
+export function fireRoutineSlot(userId: number, routineId: string, slot: Date, now: Date,
+    policy: { baseInterval: () => number | null; blocked: boolean; taskName: string }): Task | null {
+    return db.transaction(() => {
+        const row = stmts.getRoutineById.get(routineId, userId);
+        const iso = slot.toISOString();
+        if (!row?.is_active || row.last_fired_at === iso) return null;
+        db.prepare('UPDATE routines SET last_fired_at=? WHERE id=? AND user_id=?').run(iso, routineId, userId);
+        if (policy.blocked) return null;
+        const baseMs = policy.baseInterval();
+        let until = row.backoff_until ? Date.parse(row.backoff_until) : 0;
+        if (baseMs !== null && row.last_delivered_at && row.last_sent_slot) {
+            const streak = row.unanswered_streak + 1;
+            const gap = Math.min(baseMs * 2 ** Math.min(streak, 32), Math.max(baseMs, 7 * 86400000));
+            until = Date.parse(row.last_sent_slot) + gap;
+            db.prepare(`UPDATE routines SET unanswered_streak=?,last_delivered_at=NULL,backoff_until=?
+                WHERE id=? AND user_id=?`).run(streak, new Date(until).toISOString(), routineId, userId);
+        }
+        if (baseMs !== null && slot.getTime() < until - 2 * 3600000) return null;
+        cancelOpenRoutineTasks(userId, routineId, 'superseded');
+        const task: Task = {
+            id: generateShortId(), name: policy.taskName, routineId, requiresAction: !!row.requires_action,
+            status: 'pending', annoyance: row.default_annoyance as AnnoyanceLevel,
+            pingAt: now, postponeCount: 0, createdAt: now,
+        };
+        insertUserTask(userId, task);
+        db.prepare('UPDATE routines SET last_sent_slot=? WHERE id=? AND user_id=?').run(iso, routineId, userId);
+        return task;
+    })();
+}
+
+export function noteRoutineTaskDelivered(userId: number, taskId: string, now: Date): void {
+    // Superseded or silenced tasks must not overwrite the current fire's state.
+    db.prepare(`UPDATE routines SET last_delivered_at=? WHERE user_id=? AND id=(
+        SELECT routine_id FROM tasks WHERE user_id=? AND id=? AND status!='cancelled'
+            AND created_at>=routines.last_sent_slot)
+        AND EXISTS (SELECT 1 FROM users WHERE user_id=routines.user_id
+            AND (last_inbound_at IS NULL OR last_inbound_at<?))`)
+        .run(now.toISOString(), userId, userId, taskId, now.toISOString());
 }
 
 export async function updateUserTask(userId: number, taskId: string, updateFn: (t: Task) => void): Promise<void> {

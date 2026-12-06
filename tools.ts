@@ -1,5 +1,6 @@
 import {ChatCompletionTool} from "openai/resources/chat/completions";
 import {get_current_time} from "./tools.meta";
+import {SetProactiveSilence} from './tools.silence';
 import {
     AddTask,
     GetTaskById,
@@ -66,6 +67,7 @@ import { LuxmedDraftAvailability, LuxmedSaveBookingLocation, LuxmedAvailabilityS
 import { LuxmedSetScheduleAppointment, LuxmedListScheduleAppointments, LuxmedDeleteScheduleAppointment } from './tools.scheduleAppointments';
 
 export const tools = {
+    SetProactiveSilence,
     get_current_time,
     // Task tools
     GetTaskById,

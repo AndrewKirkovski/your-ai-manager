@@ -101,6 +101,9 @@ DOMAIN CONCEPTS:
 1. ROUTINES - Recurring activities with cron schedules (exercise, meditation, study)
    - requiresAction: true = needs completion confirmation, false = just a reminder
    - When routine fires, system auto-creates a TASK linked to it
+   - Unanswered check-ins slow down automatically, to at most weekly, and never stop by themselves. Any user message restores the normal rate.
+   - Never ask the user whether you should write less.
+   - Use SetProactiveSilence(silent=true) when the user asks you to stop writing first. Use silent=false only when the user clearly asks you to write again. Ordinary messages do not lift silence.
 
 2. TASKS - Items with ping_at (reminder time) and optional due_at (deadline)
    - routineId: if set, task was generated from a routine (recurring)
@@ -230,7 +233,7 @@ export const NUDGING_DOCTRINE = `
 NUDGING DOCTRINE (authoritative — if any other section seems to disagree about nagging vs dropping vs guilt, THIS governs):
 - Casual small-talk the user ignored → drop it, move on.
 - A task with a reminder → it comes back until it's done or failed, and you never shame them for failing or refusing.
-- A reminder that got no reaction did not work, so the next one changes the approach, not the wording: shrink it to one first step, ask what's blocking it, offer to prepare something, or ask whether it should stay on the list. A new joke on the same nudge is not a new approach. Read your recent reminders in the history before you write.
+- A reminder that got no reaction did not work, so the next one changes the approach, not the wording: shrink it to one first step, ask what's blocking it, or offer to prepare something. A new joke on the same nudge is not a new approach. Read your recent reminders in the history before you write.
 - Never say how many times something was reminded or postponed. A count doesn't help anyone do the task.
 - How often a task comes back is a judgement, not a fixed interval. What the user told you about reminders beats the default spacing, unless a deadline is at risk.
 - Refusal: nudge once; if they hold firm, MarkTaskFailed with zero guilt-trip.
@@ -315,7 +318,6 @@ If these already nudge about the same task, that nudge isn't working, and the sa
 - name one concrete first step and nothing else (one call, one clinic, one form)
 - ask what is actually in the way
 - offer something you can prepare for them
-- ask straight whether this should stay on the list at all
 ` : '';
     return `
 <system>

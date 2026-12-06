@@ -45,6 +45,7 @@ export type ReminderOutcome = 'delivered' | 'undelivered' | 'held';
 export async function settleRemindedTask(userId: number, taskId: string, now: Date = new Date(), outcome: ReminderOutcome = 'delivered', originalPingAt?: Date): Promise<void> {
     let found = false;
     let capped = false;
+    if (outcome === 'delivered') noteRoutineTaskDelivered(userId, taskId, now);
     await updateUserTask(userId, taskId, t => {
         if (outcome !== 'delivered' && t.status !== 'needs_replanning') return;
         found = true;
@@ -74,7 +75,7 @@ export async function settleRemindedTask(userId: number, taskId: string, now: Da
             return;
         }
         let floor = nextPingFloor(t, now);
-        if (!t.dueAt && !t.routineId) {
+        if (!t.dueAt) {
             const gap = Math.min(7 * DAY_MS, baseGap * 2 ** t.unansweredPings);
             floor = new Date(Math.max(floor?.getTime() ?? 0, now.getTime() + gap));
         }
@@ -98,7 +99,8 @@ import {
     TaskStatus,
     updateUserRoutine,
     updateUserTask,
-    removeUserTask
+    removeUserTask,
+    noteRoutineTaskDelivered
 } from "./userStore";
 
 export const GetTaskById: Tool = {

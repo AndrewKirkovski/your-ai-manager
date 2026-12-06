@@ -71,7 +71,7 @@ export async function deliverReminderBatch(deps: ReminderDeps): Promise<void> {
             const comeBack = floors.length
                 ? `, вернусь к этому ${formatDateHuman(new Date(Math.min(...floors.map(f => f.getTime()))))}`
                 : '';
-            const sent = await safeSend(bot, userId, `напомню: ${names}${comeBack} 🐺`);
+            const sent = await safeSend(bot, userId, `напомню: ${names}${comeBack} 🐺`, undefined, { proactive: true });
             if (sent) {
                 delivered = true;
                 for (const task of survivors) recordEvent('reminder_minimal', 'info', {userId, ref: task.id});

@@ -8,7 +8,8 @@ import { SMART_SCHEMA_SQL } from './luxmedSmartSchema';
  * database.ts on bot startup. */
 export function applyColumnMigrations(db: Database.Database): void {
     for (const [table, columns] of [
-        ['users', [['unreachable_at', 'TEXT'], ['unreachable_reason', 'TEXT'], ['last_inbound_at', 'TEXT']]],
+        ['users', [['unreachable_at', 'TEXT'], ['unreachable_reason', 'TEXT'], ['last_inbound_at', 'TEXT'], ['silenced_at', 'TEXT'], ['silence_reason', 'TEXT']]],
+        ['routines', [['last_fired_at', 'TEXT'], ['last_sent_slot', 'TEXT'], ['last_delivered_at', 'TEXT'], ['backoff_until', 'TEXT'], ['unanswered_streak', 'INTEGER NOT NULL DEFAULT 0']]],
         ['tasks', [['undelivered_count', 'INTEGER NOT NULL DEFAULT 0'], ['unanswered_pings', 'INTEGER NOT NULL DEFAULT 0'], ['closed_reason', 'TEXT']]],
     ] as const) {
         const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];

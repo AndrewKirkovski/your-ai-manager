@@ -10,6 +10,7 @@ import { getCurrentTime, formatDateHuman } from './dateUtils';
 import { stripSystemTags } from './telegramFormat';
 import { recordEvent } from './eventLog';
 import { isProviderDown } from './providerHealth';
+import { proactiveBlock } from './deliveryPolicy';
 
 // Mirrors index.ts — single bot-wide timezone.
 const BOT_TZ = process.env.TZ || 'Europe/Warsaw';
@@ -202,7 +203,7 @@ async function runCollisionFixerCycle(deps: CollisionFixerDeps, counts: { done: 
     const users = await getAllUsers();
 
     for (const user of users) {
-        if (!user.chatId || !deps.isUserAllowed(user.userId)) { counts.skipped++; continue; }
+        if (!user.chatId || !deps.isUserAllowed(user.userId) || proactiveBlock(user.userId)) { counts.skipped++; continue; }
         try {
             const taskEvents: ScheduleEvent[] = (user.tasks ?? [])
                 .filter(t => t.status === 'pending' && t.pingAt >= windowStart && t.pingAt <= windowEnd)
@@ -236,7 +237,7 @@ async function runCollisionFixerCycle(deps: CollisionFixerDeps, counts: { done: 
             // Awaited: bounds the cycle to one silent AI call at a time and
             // serializes with any in-flight chat reply for this user.
             await deps.enqueue(user.userId, async () => {
-                if (isProviderDown()) { counts.skipped++; return; }
+                if (isProviderDown() || proactiveBlock(user.userId)) { counts.skipped++; return; }
                 // Re-validate against fresh DB state: the queue may have delayed
                 // us behind a long chat reply, during which cluster tasks can
                 // fire (minute tick marks them completed/needs_replanning) or be

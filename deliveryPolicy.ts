@@ -1,10 +1,10 @@
 import type TelegramBot from 'node-telegram-bot-api';
-import { isUserUnreachable, setUserUnreachable, markReachable } from './userStore';
+import { isUserUnreachable, setUserUnreachable, markReachable, proactiveSilence } from './userStore';
 import { recordEvent } from './eventLog';
 import { notifyOwner } from './ownerAlerts';
 
 export function proactiveBlock(userId: number): 'unreachable' | 'silenced' | null {
-    return isUserUnreachable(userId) ? 'unreachable' : null;
+    return isUserUnreachable(userId) ? 'unreachable' : proactiveSilence(userId) ? 'silenced' : null;
 }
 
 export async function markUnreachable(userId: number, reason: string): Promise<void> {

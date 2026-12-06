@@ -7,11 +7,14 @@ import { startWebServer } from './webServer';
 import TelegramBot from 'node-telegram-bot-api';
 import { telegramBotOptions } from './telegramBotOptions';
 import { recordEvent, pruneEvents } from './eventLog';
-import { initOwnerAlerts } from './ownerAlerts';
+import { initOwnerAlerts, notifyOwner } from './ownerAlerts';
 import { proactiveBlock, handleMyChatMember } from './deliveryPolicy';
-import { noteInbound } from './userStore';
+import { noteInbound, proactiveSilence, setProactiveSilence } from './userStore';
+import { fireDueRoutine, migrateInactiveRoutineTasks, routineBaseInterval } from './routineSchedule';
+import { SetProactiveSilence, isSilencePhrase, SILENCE_REPLY, RESUME_REPLY, SILENCE_NOTE } from './tools.silence';
 import { withProviderHealth, isProviderDown, alertProviderDown, probeProvider } from './providerHealth';
 import { deliverReminderBatch } from './reminderDelivery';
+import { settleRemindedTask } from './tools.tasks';
 import OpenAI from 'openai';
 import cron from 'node-cron';
 import { initLuxmedMonitor, runLuxmedMonitoringCycle } from './luxmedMonitor';
@@ -51,7 +54,6 @@ import {safeSend, stripSystemTags, textify} from './telegramFormat';
 import {runHistoryCompaction} from './historyCompaction';
 import {runStyleScan} from './styleScan';
 import {runCollisionFixer} from './taskCollisionFixer';
-import {CronExpressionParser} from 'cron-parser';
 import {formatDateHuman, formatDateWithOffset, formatCronHuman, getCurrentTime} from './dateUtils';
 import {initializeMediaParser, getMediaParser} from './mediaParser';
 import {initStatTools} from './tools.stats';
@@ -460,11 +462,18 @@ async function getCurrentInfo(userId: number, opts?: { userFacing?: boolean }): 
 
     // Goal / routine-name / task-name are AI- or user-writable free text. Strip
     // <system> before interpolation so they can't forge fake system directives.
+    const silenceOn = proactiveSilence(userId) !== null;
     const Memory = `
 Goal: ${stripSystemTags(user.preferences.goal || 'not set')}
+Proactive silence: ${silenceOn ? 'ON. Do not write first. Only an explicit request to resume can lift it.' : 'off'}
+${silenceOn ? SILENCE_NOTE : ''}
 
 Routines/Schedule:
-${activeRoutines.map(r => `id: ${r.id} cron: ${r.cron} defaultAnnoyance: ${r.defaultAnnoyance} name: ${stripSystemTags(r.name)} timesCompleted: ${r.stats.completed} timesFailed: ${r.stats.failed}`).join('\n') || 'no active routines'}
+${activeRoutines.map(r => {
+    const base = routineBaseInterval(r.cron, r.lastSentSlot ?? new Date());
+    const interval = base === null ? 'every cron slot' : `${Math.min(base * 2 ** Math.min(r.unansweredStreak ?? 0, 32), Math.max(base, 7 * 86400000)) / 86400000} days`;
+    return `id: ${r.id} cron: ${r.cron} currentInterval: ${interval} unansweredStreak: ${r.unansweredStreak ?? 0} defaultAnnoyance: ${r.defaultAnnoyance} name: ${stripSystemTags(r.name)} timesCompleted: ${r.stats.completed} timesFailed: ${r.stats.failed}`;
+}).join('\n') || 'no active routines'}
 
 Pending Tasks:
 ${pendingTasks.map(t => `id: ${t.id} dueAt: ${t.dueAt?formatDateWithOffset(t.dueAt):'none'} pingAt: ${formatDateHuman(t.pingAt)} annoyance: ${t.annoyance} name: ${stripSystemTags(t.name)}`).join('\n') || 'no active tasks'}
@@ -572,6 +581,7 @@ async function replyToUser(
 // if a slow AI call from a previous tick hasn't finished yet (otherwise two
 // ticks can stack and double-fire reminders).
 let routineTickRunning = false;
+migrateInactiveRoutineTasks();
 cron.schedule('* * * * *', async () => {
     if (routineTickRunning) {
         console.warn('⏰ Previous routine tick still running, skipping this cycle');
@@ -590,7 +600,7 @@ cron.schedule('* * * * *', async () => {
     });
 
     for (const user of users) {
-        if (!user.chatId || proactiveBlock(user.userId)) continue;
+        if (!user.chatId) continue;
 
         // Ensure user has collections initialized
         if (!user.routines) user.routines = [];
@@ -601,44 +611,8 @@ cron.schedule('* * * * *', async () => {
             if (!routine.isActive) continue;
 
             try {
-                // Check if routine should fire based on cron. Pin parser to BOT_TZ
-                // so e.g. "0 9 * * *" fires at 09:00 BOT_TZ regardless of host TZ
-                // and survives DST transitions.
-                const cronInterval = CronExpressionParser.parse(routine.cron, { tz: BOT_TZ });
-                cronInterval.next(); // advance iterator so .prev() returns the last fire time
-                const lastFireTime = cronInterval.prev().toDate();
-
-                // If lastFireTime is within the last minute, this routine should fire
-                const timeSinceLastFire = now.toMillis() - lastFireTime.getTime();
-                if (timeSinceLastFire <= 60000) { // Within 1 minute
-                    console.log('🔔 Firing routine to create task:', routine);
-
-                    // Create new task instance from routine. Re-textify name in case
-                    // the routine was created before textify-at-write landed.
-                    const newTask: Task = {
-                        id: generateShortId(),
-                        name: textify(routine.name),
-                        routineId: routine.id,
-                        requiresAction: routine.requiresAction,
-                        status: 'pending',
-                        annoyance: routine.defaultAnnoyance,
-                        pingAt: now.toJSDate(),
-                        postponeCount: 0,
-                        createdAt: now.toJSDate()
-                    };
-
-                    await addUserTask(user.userId, newTask);
-
-                    console.log('✅ Created task from routine:', newTask);
-                } else {
-                    /* console.log('⏳ Routine not ready to fire yet:', {
-                        userId: user.userId,
-                        routineId: routine.id,
-                        nextFireTime: nextFireTime.toISOString(),
-                        lastFireTime: lastFireTime.toISOString(),
-                        now: now.toISO()
-                    }); */
-                }
+                const newTask = fireDueRoutine(user.userId, routine, now.toJSDate());
+                if (newTask) console.log('✅ Created task from routine:', newTask);
             } catch (error) {
                 console.error('❌ Error checking routine:', {
                     userId: user.userId,
@@ -649,7 +623,9 @@ cron.schedule('* * * * *', async () => {
             }
         }
 
-        if (isProviderDown()) continue;
+        // Refresh after superseding old tasks and adding this slot's task.
+        user.tasks = await getAllTasks(user.userId);
+        if (isProviderDown() || proactiveBlock(user.userId)) continue;
 
         // 2. Check pending tasks. ALL tasks due this tick for a user are
         //    reminded in ONE batch turn that groups related ones (e.g. several
@@ -700,7 +676,9 @@ cron.schedule('* * * * *', async () => {
             // ONE reminder turn for the whole batch. Fire-and-forget on the
             // per-user queue so this tick returns immediately (awaiting would
             // stall every user's tick behind one AI roundtrip).
-            if (marked.length > 0) void enqueuePerUser(user.userId, () => deliverReminderBatch({
+            if (proactiveBlock(user.userId)) {
+                for (const task of marked) await settleRemindedTask(user.userId, task.id, nowDate, 'held', task.pingAt);
+            } else if (marked.length > 0) void enqueuePerUser(user.userId, () => deliverReminderBatch({
                 userId: user.userId, tasks: marked, bot, provider, model: OPEN_AI_MODEL, getCurrentInfo,
             }));
         }
@@ -1237,6 +1215,12 @@ async function processIncomingMessage(
     return { content: processedContent, logIndicator };
 }
 
+bot.onText(/^\/(stop|resume)(?:@\w+)?\s*$/i, serialTextHandler(async (msg, match) => {
+    const silent = match![1].toLowerCase() === 'stop';
+    await SetProactiveSilence.execute({ userId: msg.from!.id, silent, reason: silent ? '/stop' : '/resume' });
+    await safeSend(bot, msg.chat.id, silent ? SILENCE_REPLY : RESUME_REPLY);
+}));
+
 bot.on('message', (msg) => {
     const userId = msg.from?.id;
     if (!userId) return;
@@ -1245,6 +1229,11 @@ bot.on('message', (msg) => {
         return;
     }
     noteInbound(userId);
+    // Apply before either queue: an earlier slow media or AI turn must not
+    // delay the user's request to stop proactive messages.
+    if (msg.text && (/^\/stop(?:@\w+)?\s*$/i.test(msg.text) || isSilencePhrase(msg.text))) {
+        setProactiveSilence(userId, true, msg.text);
+    }
     // Unknown slash commands have no onText handler. Hold them at ingress so
     // schedule text such as "/busy Tuesday" cannot race a booking submission.
     if (msg.text?.startsWith('/')) {
@@ -1270,6 +1259,7 @@ bot.on('message', (msg) => {
             // We dispatch from inside the side-effects queue so it serializes
             // with any subsequent message processing for this brand-new user.
             const existing = await getUser(userId);
+            const silenceRequested = isSilencePhrase(msg.text ?? '');
             if (!existing) {
                 console.log('👤 New user detected, creating profile:', {
                     userId, chatId: msg.chat.id, timestamp: new Date().toISOString(),
@@ -1280,6 +1270,15 @@ bot.on('message', (msg) => {
                     tasks: [], routines: [], memory: {}, messageHistory: [],
                 });
                 noteInbound(userId);
+                if (silenceRequested) {
+                    await SetProactiveSilence.execute({ userId, silent: true, reason: msg.text! });
+                    await addMessageToHistory(userId, 'user', stripSystemTags(msg.text!) + '\n' + SILENCE_NOTE);
+                    if (isProviderDown()) {
+                        pendingUserInput.delete(userId);
+                        await safeSend(bot, msg.chat.id, SILENCE_REPLY);
+                    } else pendingUserInput.set(userId, true);
+                    return;
+                }
                 // During an outage keep the first real message too.
                 if (isProviderDown()) {
                     await addMessageToHistory(userId, 'user', stripSystemTags(msg.text ?? msg.caption ?? `[User sent ${msg.photo ? 'a photo' : msg.sticker ? 'a sticker' : msg.voice ? 'a voice message' : 'media'}]`));
@@ -1305,8 +1304,19 @@ bot.on('message', (msg) => {
             if (!existing.messageHistory) existing.messageHistory = [];
             await setUser(existing);
 
+            if (silenceRequested) {
+                await notifyOwner(`silenced:${userId}`, `Telegram user ${userId} enabled proactive silence: ${msg.text!}`, 24 * 3600000);
+                if (isProviderDown()) {
+                    pendingUserInput.delete(userId);
+                    await addMessageToHistory(userId, 'user', stripSystemTags(msg.text!) + '\n' + SILENCE_NOTE);
+                    await safeSend(bot, msg.chat.id, SILENCE_REPLY);
+                    return;
+                }
+            }
+
             const processed = await processIncomingMessage(msg, userId);
             if (!processed) return; // unsupported type or fatal media error already-notified
+            if (silenceRequested) processed.content += '\n' + SILENCE_NOTE;
 
             console.log('📨 Received user message:', {
                 userId,

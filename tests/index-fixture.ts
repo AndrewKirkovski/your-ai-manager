@@ -10,7 +10,8 @@ export function callback(registration: string, event: string, globals: Record<st
     const matches: ts.Node[] = [];
     function visit(node: ts.Node) {
         if (ts.isCallExpression(node) && node.expression.getText(source) === registration
-            && ts.isStringLiteral(node.arguments[0]) && node.arguments[0].text === event) matches.push(node.arguments[1]);
+            && ((ts.isStringLiteral(node.arguments[0]) && node.arguments[0].text === event)
+                || (ts.isRegularExpressionLiteral(node.arguments[0]) && node.arguments[0].getText(source) === event))) matches.push(node.arguments[1]);
         ts.forEachChild(node, visit);
     }
     visit(source);
