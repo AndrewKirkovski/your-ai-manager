@@ -116,7 +116,7 @@ test('many users preserve every summary section in one message of at most 4000 c
     for (const section of ['AI spend:', 'User messages:', 'Reminders:', 'Routines in backoff:', 'Compactions:', 'Free disk:', 'AI downtime:', 'LuxMed:', 'Sidecar calls per day:'])
         assert.ok(text.includes(section), section);
     const {bot, sent} = fakeBot();
-    await handleDigestCommand(bot, {from: {id: 9000}, chat: {id: 9000}} as any, NOW);
+    await handleDigestCommand(bot, {from: {id: 9000}, chat: {id: 9000, type: 'private'}} as any, NOW);
     assert.equal(sent.length, 1);
     assert.ok(sent[0].length <= 4000);
     assert.match(sent[0], /user details omitted\.$/);
@@ -146,12 +146,16 @@ test('real compaction records the source row count for the digest without counti
     assert.match(await digest(), /Compactions: 1; rows compacted: 2\./);
 });
 
-test('/digest callback sends nothing for a non-owner and works for the owner without pausing LuxMed', async () => {
+test('/digest callback sends only to the owner in a private chat without pausing LuxMed', async () => {
     const {bot, sent} = fakeBot();
     const handler = callback('bot.onText', '/^\\/digest(?:@\\w+)?\\s*$/', {bot, handleDigestCommand, recordEvent: () => { throw new Error('unexpected command failure'); }});
-    await handler({from: {id: 1}, chat: {id: 1}});
+    await handler({from: {id: 1}, chat: {id: 1, type: 'private'}});
     assert.equal(sent.length, 0);
-    await handler({from: {id: 9000}, chat: {id: 9000}});
+    for (const type of ['group', 'supergroup', 'channel']) {
+        await handler({from: {id: 9000}, chat: {id: -123, type}});
+        assert.equal(sent.length, 0, `digest must stay out of ${type} chats`);
+    }
+    await handler({from: {id: 9000}, chat: {id: 9000, type: 'private'}});
     assert.equal(sent.length, 1);
     assert.match(sent[0], /Weekly digest:/);
     assert.equal(slashMessageNeedsIngressHold('/digest'), false);
@@ -161,7 +165,7 @@ test('/digest callback sends nothing for a non-owner and works for the owner wit
 test('scheduled digest uses the six-day owner interval and manual requests do not consume it', async () => {
     const {bot, sent} = fakeBot();
     initOwnerAlerts(bot);
-    await handleDigestCommand(bot, {from: {id: 9000}, chat: {id: 9000}} as any, NOW);
+    await handleDigestCommand(bot, {from: {id: 9000}, chat: {id: 9000, type: 'private'}} as any, NOW);
     await sendWeeklyDigest(NOW); await sendWeeklyDigest(NOW + 5 * 86400000);
     assert.equal(sent.length, 2);
     await sendWeeklyDigest(NOW + 6 * 86400000);

@@ -99,6 +99,7 @@ export async function sendWeeklyDigest(now = Date.now()): Promise<void> {
 }
 
 export async function handleDigestCommand(bot: TelegramBot, msg: TelegramBot.Message, now = Date.now()): Promise<void> {
+    if (msg.chat.type !== 'private') return;
     const ownerId = Number(process.env.OWNER_USER_ID);
     if (!Number.isSafeInteger(ownerId) || ownerId <= 0 || msg.from?.id !== ownerId) return;
     await safeSend(bot, msg.chat.id, await buildWeeklyDigest(now), {parse_mode: undefined});
