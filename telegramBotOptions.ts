@@ -15,7 +15,7 @@ export function telegramBotOptions(requestTimeoutMs = TELEGRAM_REQUEST_TIMEOUT_M
     return {
         // Telegram keeps the last allowed_updates list, so request callback queries explicitly or inline buttons are silently dropped.
         // The library form-encodes getUpdates params, so the array must be sent as a JSON string.
-        polling: {params: {allowed_updates: JSON.stringify(['message', 'callback_query']) as unknown as string[]}},
+        polling: {params: {allowed_updates: JSON.stringify(['message', 'callback_query', 'my_chat_member']) as unknown as string[]}},
         request: {timeout: requestTimeoutMs} as TelegramBot.ConstructorOptions['request'],
     };
 }

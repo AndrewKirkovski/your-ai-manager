@@ -7,6 +7,15 @@ import { SMART_SCHEMA_SQL } from './luxmedSmartSchema';
  * before CREATE INDEX statements that reference the new columns. Called by
  * database.ts on bot startup. */
 export function applyColumnMigrations(db: Database.Database): void {
+    for (const [table, columns] of [
+        ['users', [['unreachable_at', 'TEXT'], ['unreachable_reason', 'TEXT'], ['last_inbound_at', 'TEXT']]],
+        ['tasks', [['undelivered_count', 'INTEGER NOT NULL DEFAULT 0'], ['unanswered_pings', 'INTEGER NOT NULL DEFAULT 0'], ['closed_reason', 'TEXT']]],
+    ] as const) {
+        const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+        for (const [name, type] of columns) {
+            if (!cols.some(c => c.name === name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+        }
+    }
     // A booking stays locked in the sidecar until the bot records its outcome.
     {
         const cols = db.prepare('PRAGMA table_info(luxmed_booking_attempts)').all() as { name: string }[];
@@ -202,6 +211,20 @@ export function applyColumnMigrations(db: Database.Database): void {
 }
 
 export const SCHEMA_SQL = `
+    CREATE TABLE IF NOT EXISTS bot_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL,
+        level TEXT NOT NULL,
+        type TEXT NOT NULL,
+        user_id INTEGER,
+        ref TEXT,
+        data TEXT
+    );
+    CREATE TABLE IF NOT EXISTS bot_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS users (
         user_id                INTEGER PRIMARY KEY,
         chat_id                INTEGER,
@@ -377,6 +400,9 @@ export const SCHEMA_SQL = `
 ${SMART_SCHEMA_SQL}`;
 
 export const INDEXES_SQL = `
+    CREATE INDEX IF NOT EXISTS idx_bot_events_ts ON bot_events(ts);
+    CREATE INDEX IF NOT EXISTS idx_bot_events_type_ts ON bot_events(type, ts);
+    CREATE INDEX IF NOT EXISTS idx_bot_events_user_ts ON bot_events(user_id, ts);
     CREATE INDEX IF NOT EXISTS idx_routines_user ON routines(user_id);
     CREATE INDEX IF NOT EXISTS idx_tasks_user ON tasks(user_id);
     CREATE INDEX IF NOT EXISTS idx_tasks_status_ping ON tasks(status, ping_at);

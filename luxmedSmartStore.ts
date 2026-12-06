@@ -4,6 +4,7 @@ import db from './database';
 import { BOOKING_ZONE, expandRule, validatePolicy, zonedTime, type AvailabilityPolicy, type BusyInterval, type Commitment, type Place } from './luxmedAvailability';
 import type { LuxmedTerm } from './luxmedAdapter';
 import { providerStreetMatches } from './googleRoutes';
+import { recordEvent } from './eventLog';
 
 export interface SavedPolicy { userId: number; revision: number; policy: AvailabilityPolicy; state: string; holdToken: string | null; }
 export interface Enrollment { monitoring_id: string; user_id: number; state: string; status: string; next_check: number; failures: number; confirmed_fingerprint: string | null; confirmed_provider_fingerprint: string | null; confirmed_clinic_fingerprint: string | null; }
@@ -531,21 +532,28 @@ export class SmartBookingStore {
     notify(id: string, userId: number, message: string): void {
         this.db.prepare('INSERT OR IGNORE INTO luxmed_notification_outbox(id,user_id,message,created_at) VALUES (?,?,?,?)').run(id, userId, message, Date.now());
     }
-    async deliver(send: (userId: number, message: string) => Promise<unknown>): Promise<void> {
+    async deliver(send: (userId: number, message: string) => Promise<unknown>, canDeliver?: (userId: number) => boolean): Promise<void> {
         if (this.delivering) return;
         this.delivering = true;
         try {
             const messages = this.db.prepare(`SELECT * FROM luxmed_notification_outbox
                 WHERE delivered_at IS NULL AND (last_attempt_at IS NULL OR last_attempt_at<=?)
-                ORDER BY COALESCE(last_attempt_at, 0), created_at LIMIT 20`)
+                ORDER BY COALESCE(last_attempt_at, 0), created_at`)
                 .all(Date.now() - 60000) as { id: string; user_id: number; message: string }[];
+            let attempted = 0;
             for (const m of messages) {
+                if (attempted >= 20) break;
+                if (canDeliver && !canDeliver(m.user_id)) continue;
+                attempted++;
                 try {
                     this.db.prepare('UPDATE luxmed_notification_outbox SET last_attempt_at=? WHERE id=?').run(Date.now(), m.id);
                     const receipt = await send(m.user_id, m.message);
                     if (receipt == null || receipt === false) throw new Error('Telegram did not confirm delivery.');
                     this.db.prepare('UPDATE luxmed_notification_outbox SET delivered_at=? WHERE id=?').run(Date.now(), m.id);
-                } catch { console.warn('[LuxMed smart] Notification delivery deferred', { notificationId: m.id }); }
+                } catch (error) {
+                    recordEvent('luxmed_notification_failed', 'warn', { userId: m.user_id, ref: m.id, data: { error: String(error) } });
+                    console.warn('[LuxMed smart] Notification delivery deferred', { notificationId: m.id });
+                }
             }
         } finally { this.delivering = false; }
     }

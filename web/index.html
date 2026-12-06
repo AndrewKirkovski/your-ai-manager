@@ -908,7 +908,7 @@
                     <td class="py-2 px-2">
                         <select class="bg-dark-bg border border-dark-border rounded px-2 py-1 text-xs"
                             onchange="updateTask('${t.id}', 'status', this.value)">
-                            ${['pending', 'completed', 'failed', 'needs_replanning'].map(s =>
+                            ${['pending', 'completed', 'failed', 'needs_replanning', 'cancelled'].map(s =>
                                 `<option value="${s}" ${t.status === s ? 'selected' : ''}>${s}</option>`
                             ).join('')}
                         </select>

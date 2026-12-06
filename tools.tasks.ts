@@ -224,8 +224,8 @@ export const GetTasksByStatus: Tool = {
         properties: {
             status: {
                 type: 'string',
-                description: 'The status to filter tasks by (e.g., "pending", "completed", "failed", "needs_replanning"). Defaults to "pending" if not specified.',
-                enum: ['pending', 'completed', 'failed', 'needs_replanning']
+                description: 'The status to filter tasks by (e.g., "pending", "completed", "failed", "needs_replanning", "cancelled"). Defaults to "pending" if not specified.',
+                enum: ['pending', 'completed', 'failed', 'needs_replanning', 'cancelled']
             }
         },
         required: []
@@ -235,8 +235,8 @@ export const GetTasksByStatus: Tool = {
         const status = (args.status as TaskStatus) || 'pending';
 
         // Validate status
-        if (!['pending', 'completed', 'failed', "needs_replanning"].includes(status)) {
-            throw new Error(`Invalid status: ${status}. Must be one of: pending, completed, failed`);
+        if (!['pending', 'completed', 'failed', 'needs_replanning', 'cancelled'].includes(status)) {
+            throw new Error(`Invalid status: ${status}. Must be one of: pending, completed, failed, needs_replanning, cancelled`);
         }
 
         const allTasks = await getAllTasks(userId);
@@ -267,7 +267,7 @@ export const UpdateTask: Tool = {
             status: {
                 type: 'string',
                 description: 'The new status for the task',
-                enum: ['pending', 'completed', 'failed', 'needs_replanning']
+                enum: ['pending', 'completed', 'failed', 'needs_replanning', 'cancelled']
             },
             annoyance: {
                 type: 'string',
@@ -305,8 +305,8 @@ export const UpdateTask: Tool = {
         const taskId = args.task_id;
 
         // Validate status if provided
-        if (args.status && !['pending', 'completed', 'failed', 'needs_replanning'].includes(args.status)) {
-            throw new Error(`Invalid status: ${args.status}. Must be one of: pending, completed, failed, needs_replanning`);
+        if (args.status && !['pending', 'completed', 'failed', 'needs_replanning', 'cancelled'].includes(args.status)) {
+            throw new Error(`Invalid status: ${args.status}. Must be one of: pending, completed, failed, needs_replanning, cancelled`);
         }
 
         // Validate annoyance level if provided

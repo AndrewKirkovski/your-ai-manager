@@ -6,6 +6,10 @@ import { startWebServer } from './webServer';
 
 import TelegramBot from 'node-telegram-bot-api';
 import { telegramBotOptions } from './telegramBotOptions';
+import { recordEvent, pruneEvents } from './eventLog';
+import { initOwnerAlerts } from './ownerAlerts';
+import { proactiveBlock, handleMyChatMember } from './deliveryPolicy';
+import { noteInbound } from './userStore';
 import OpenAI from 'openai';
 import cron from 'node-cron';
 import { initLuxmedMonitor, runLuxmedMonitoringCycle } from './luxmedMonitor';
@@ -256,6 +260,7 @@ function serialTextHandler(handler: TextHandler, holdOnReceipt: boolean | ((matc
                         preferences: { goal: '' },
                         tasks: [], routines: [], memory: {}, messageHistory: [],
                     });
+                    noteInbound(userId);
                 }
             } catch (e) {
                 console.warn('[serialTextHandler] profile bootstrap failed:', e instanceof Error ? e.message : e);
@@ -315,7 +320,11 @@ const VISION_MODEL = process.env.VISION_MODEL || 'claude-sonnet-4-20250514';
 const STICKER_LOOKUP_MODEL = process.env.STICKER_LOOKUP_MODEL || 'claude-haiku-4-5-20251001';
 
 const bot = new TelegramBot(TELEGRAM_TOKEN, telegramBotOptions());
+initOwnerAlerts(bot);
 initLuxmedMonitor(bot);
+bot.on('my_chat_member', update => {
+    void handleMyChatMember(update).catch(error => recordEvent('delivery_policy_failed', 'error', { data: String(error) }));
+});
 initSmartBookingTools(bot);
 // Start the admin/webhook server after the bot exists so the LuxMed webhook
 // can deliver notifications via bot.sendMessage.
@@ -581,7 +590,7 @@ cron.schedule('* * * * *', async () => {
     });
 
     for (const user of users) {
-        if (!user.chatId) continue;
+        if (!user.chatId || proactiveBlock(user.userId)) continue;
 
         // Ensure user has collections initialized
         if (!user.routines) user.routines = [];
@@ -802,6 +811,9 @@ cron.schedule('* * * * *', async () => {
         routineTickRunning = false;
     }
 }, { timezone: BOT_TZ });
+
+// Retain operational events for 90 days and AI calls for 30 days.
+cron.schedule('0 3 * * *', () => pruneEvents(), { timezone: BOT_TZ });
 
 // Compact history once per hour
 cron.schedule('0 * * * *', async () => {
@@ -1324,6 +1336,7 @@ bot.on('message', (msg) => {
         console.warn(`[auth] Rejected message from non-allowlisted userId=${userId}`);
         return;
     }
+    noteInbound(userId);
     // Unknown slash commands have no onText handler. Hold them at ingress so
     // schedule text such as "/busy Tuesday" cannot race a booking submission.
     if (msg.text?.startsWith('/')) {
@@ -1358,6 +1371,7 @@ bot.on('message', (msg) => {
                     preferences: { goal: '' },
                     tasks: [], routines: [], memory: {}, messageHistory: [],
                 });
+                noteInbound(userId);
                 // Fire greeting immediately on the AI-reply queue (bypasses burst).
                 void enqueuePerUser(userId, () => AIService.streamAIResponse({
                     userId,
@@ -1440,12 +1454,14 @@ bot.on('error', (error) => {
 // Without an explicit listener node-telegram-bot-api surfaces warnings and
 // some Node versions treat it as unhandled.
 bot.on('polling_error', (error) => {
+    recordEvent('polling_error', 'error', { data: { error: error instanceof Error ? error.message : String(error) } });
     console.error('Bot polling_error:', error instanceof Error ? error.message : error);
 });
 
 // Last-resort handlers — a floating promise rejection from any tool, cron,
 // or stream callback should be logged and swallowed, not take down the bot.
 process.on('unhandledRejection', (reason) => {
+    recordEvent('unhandled_rejection', 'error', { data: { error: reason instanceof Error ? reason.stack : String(reason) } });
     console.error('[unhandledRejection]', reason instanceof Error ? reason.stack : reason);
 });
 process.on('uncaughtException', (error) => {

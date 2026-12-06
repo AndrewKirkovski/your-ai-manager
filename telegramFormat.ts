@@ -2,6 +2,7 @@ import TelegramBot from 'node-telegram-bot-api';
 import { marked } from 'marked';
 import sanitizeHtml from 'sanitize-html';
 import { getAllAnalyzedCustomEmojis, getAllSendableStickers, type StickerCacheEntry } from './userStore';
+import { noteDeliveryError } from './deliveryPolicy';
 
 /** Tags whose content must NEVER reach the user (sanitize-html strips tag + children).
  * htmlparser2 auto-closes unclosed tags at end-of-input, so partial chunks mid-stream
@@ -429,10 +430,12 @@ export async function safeSend(
             try {
                 last = await bot.sendMessage(chatId, chunk, finalOpts);
             } catch (err) {
+                if (await noteDeliveryError(chatId, err)) return null;
                 const msg = err instanceof Error ? err.message : String(err);
                 console.error('[telegramFormat] chunked sendMessage failed:', msg);
                 if (finalOpts.parse_mode && msg.includes("can't parse entities")) {
-                    try { last = await bot.sendMessage(chatId, chunk); } catch { /* best effort */ }
+                    try { last = await bot.sendMessage(chatId, chunk); }
+                    catch (retryErr) { if (await noteDeliveryError(chatId, retryErr)) return null; }
                 }
             }
         }
@@ -441,6 +444,7 @@ export async function safeSend(
     try {
         return await bot.sendMessage(chatId, finalText, finalOpts);
     } catch (err) {
+        if (await noteDeliveryError(chatId, err)) return null;
         const msg = err instanceof Error ? err.message : String(err);
         console.error('[telegramFormat] sendMessage failed:', msg);
         if (finalOpts.parse_mode && msg.includes("can't parse entities")) {
@@ -449,6 +453,7 @@ export async function safeSend(
                 // so users don't see raw <tg-emoji>/<b> tags when HTML parsing fails.
                 return await bot.sendMessage(chatId, text);
             } catch (retryErr) {
+                await noteDeliveryError(chatId, retryErr);
                 console.error('[telegramFormat] plain-text fallback also failed:',
                     retryErr instanceof Error ? retryErr.message : retryErr);
                 return null;

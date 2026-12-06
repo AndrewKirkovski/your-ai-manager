@@ -21,6 +21,8 @@ import { safeSend, escapeHtml } from './telegramFormat';
 import { smartStore } from './luxmedSmartStore';
 import { smartBooking, monitorReservationCoverage } from './luxmedSmartBooking';
 import { zonedTime } from './luxmedAvailability';
+import { recordEvent } from './eventLog';
+import { proactiveBlock } from './deliveryPolicy';
 
 let botInstance: TelegramBot | null = null;
 
@@ -45,7 +47,8 @@ async function getEnglishDoctorIds(accountId: number, cityId: number, serviceId:
         const englishIds = new Set(doctors.filter(d => d.isEnglishSpeaker).map(d => d.id));
         englishDoctorCache.set(key, {ids:englishIds,expires:Date.now()+3600000});
         return englishIds;
-    } catch {
+    } catch (error) {
+        recordEvent('luxmed_monitor_failed', 'warn', { data: { operation: 'english_doctors', accountId, error: String(error) } });
         return null;
     }
 }
@@ -112,7 +115,8 @@ async function filterTermsByTransit(terms: LuxmedTerm[], config: LuxmedMonitorin
         try {
             const cities = await luxmedGetCities(config.accountId);
             cityName = cities.find(city => city.id === config.cityId)?.name || 'Warszawa';
-        } catch {
+        } catch (error) {
+            recordEvent('luxmed_monitor_failed', 'warn', { userId: config.userId, ref: config.id, data: { operation: 'cities', error: String(error) } });
             cityName = 'Warszawa';
         }
     }
@@ -197,7 +201,7 @@ async function processMonitoring(config: LuxmedMonitoringConfig, search:typeof l
         return;
     }
     // Check if monitoring date range is still valid
-    const now = new Date();
+    const now = new Date(Date.now());
     const dateTo = new Date(zonedTime(/^\d{4}-\d{2}-\d{2}$/.test(config.dateTo)?`${config.dateTo}T23:59:59`:config.dateTo));
     if (Number.isNaN(dateTo.getTime()) || dateTo < now) {
         deactivateLuxmedMonitoring(config.id, config.userId);
@@ -234,6 +238,7 @@ async function processMonitoring(config: LuxmedMonitoringConfig, search:typeof l
             const result=await smartBooking.process(config,terms);
             smartStore.status(config.id,result.message);
             if(result.state==='retryable_failure') {
+                recordEvent('luxmed_monitor_failed', 'warn', { userId: config.userId, ref: config.id, data: { operation: 'smart_booking', error: result.message } });
                 const failures=(smartStore.enrollment(config.id)?.failures||0)+1;
                 smartStore.db.prepare(`UPDATE luxmed_smart_monitors SET status=?,failures=?,next_check=MAX(next_check,?) WHERE user_id=? AND state='active'
                     AND monitoring_id IN (SELECT id FROM luxmed_monitorings WHERE account_id=? AND user_id=? AND active=1)`)
@@ -282,6 +287,7 @@ async function processMonitoring(config: LuxmedMonitoringConfig, search:typeof l
                 }
             } catch (err) {
                 const errMsg = err instanceof Error ? err.message : String(err);
+                recordEvent('luxmed_monitor_failed', 'error', { userId: config.userId, ref: config.id, data: { operation: 'autobook', error: errMsg } });
                 console.error(`[LuxMed Monitor] ${config.id}: Auto-book failed: ${errMsg}`);
                 // Don't deactivate — try again next cycle
                 // But notify user only once to avoid spam every 10 min
@@ -315,6 +321,7 @@ async function processMonitoring(config: LuxmedMonitoringConfig, search:typeof l
         }
     } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
+        recordEvent('luxmed_monitor_failed', 'error', { userId: config.userId, ref: config.id, data: { operation: 'monitor', error: errMsg } });
         if(smart) {
             const failures=(smartStore.enrollment(config.id)?.failures||0)+1;
             const delay=Math.max(intervalMs,err instanceof LuxmedApiError&&Number.isFinite(err.retryAfterMs)?err.retryAfterMs!:0);
@@ -350,11 +357,13 @@ const runningAccounts=new Set<number>();
 const lastAccountMonitor=new Map<number,string>();
 const recentSearches=new Map<string,{started:number;result:Promise<LuxmedTerm[]>}>();
 export async function runLuxmedMonitoringCycle(): Promise<void> {
-    void smartBooking.reconcile();
+    void smartBooking.reconcile().catch(error => recordEvent('luxmed_monitor_failed', 'error', { data: { operation: 'reconcile', error: String(error) } }));
     const activeConfigs = getActiveLuxmedMonitorings();
-    void smartBooking.refreshActiveReservations(activeConfigs).catch(error =>
-        console.warn('[LuxMed smart] Periodic reservation refresh deferred', error));
-    if(botInstance)await smartStore.deliver((userId,message)=>safeSend(botInstance!,userId,message));
+    void smartBooking.refreshActiveReservations(activeConfigs).catch(error => {
+        recordEvent('luxmed_monitor_failed', 'warn', { data: { operation: 'refresh_reservations', error: String(error) } });
+        console.warn('[LuxMed smart] Periodic reservation refresh deferred', error);
+    });
+    if(botInstance)await smartStore.deliver((userId,message)=>safeSend(botInstance!,userId,message), userId => proactiveBlock(userId) === null);
     const groups=new Map<number,LuxmedMonitoringConfig[]>();
     for(const config of activeConfigs) {
         const smart=smartStore.enrollment(config.id);

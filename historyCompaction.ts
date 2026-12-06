@@ -4,6 +4,7 @@ import {HISTORY_COMPACTION_PROMPT} from './constants';
 import {ROUTE_EFFORT} from './aiProvider';
 import type {AIProvider} from './aiProvider';
 import {stripSystemTags} from './telegramFormat';
+import {recordEvent} from './eventLog';
 
 /** A run of consecutive assistant messages with their DB IDs */
 type CompactableRun = {
@@ -109,49 +110,60 @@ async function summarizeRun(
  */
 export async function runHistoryCompaction(provider: AIProvider, model: string): Promise<number> {
     let totalCompactions = 0;
-    const users = await getAllUsers();
+    let failed = 0, skipped = 0;
+    try {
+        const users = await getAllUsers();
 
-    console.log(`🗜️ History compaction started for ${users.length} user(s)`);
+        console.log(`🗜️ History compaction started for ${users.length} user(s)`);
 
-    for (const userData of users) {
-        if (totalCompactions >= MAX_COMPACTIONS_PER_RUN) {
-            console.log(`🗜️ Reached compaction limit (${MAX_COMPACTIONS_PER_RUN}), stopping`);
-            break;
-        }
+        for (const userData of users) {
+            if (totalCompactions >= MAX_COMPACTIONS_PER_RUN) {
+                console.log(`🗜️ Reached compaction limit (${MAX_COMPACTIONS_PER_RUN}), stopping`);
+                break;
+            }
 
-        const history = await getMessageHistoryWithIds(userData.userId);
-        if (!history.length) continue;
+            const history = await getMessageHistoryWithIds(userData.userId);
+            if (!history.length) { skipped++; continue; }
 
-        const runs = findCompactableRuns(history);
-        if (runs.length === 0) continue;
+            const runs = findCompactableRuns(history);
+            if (runs.length === 0) { skipped++; continue; }
 
-        console.log(`🗜️ User ${userData.userId}: found ${runs.length} compactable run(s)`);
+            console.log(`🗜️ User ${userData.userId}: found ${runs.length} compactable run(s)`);
 
-        for (const run of runs) {
-            if (totalCompactions >= MAX_COMPACTIONS_PER_RUN) break;
+            for (const run of runs) {
+                if (totalCompactions >= MAX_COMPACTIONS_PER_RUN) break;
 
-            try {
-                const dateRange = buildDateRange(run);
-                const summary = await summarizeRun(run, dateRange, provider, model);
+                try {
+                    const dateRange = buildDateRange(run);
+                    const summary = await summarizeRun(run, dateRange, provider, model);
 
-                const compactedContent = `<system>Compacted summary of ${run.messages.length} bot messages from ${dateRange}</system>\n${summary}`;
+                    const compactedContent = `<system>Compacted summary of ${run.messages.length} bot messages from ${dateRange}</system>\n${summary}`;
 
-                compactMessages(
-                    userData.userId,
-                    run.startId,
-                    run.endId,
-                    compactedContent,
-                    run.messages[0].timestamp,
-                );
+                    compactMessages(
+                        userData.userId,
+                        run.startId,
+                        run.endId,
+                        compactedContent,
+                        run.messages[0].timestamp,
+                    );
 
-                totalCompactions++;
-                console.log(`🗜️ User ${userData.userId}: compacted ${run.messages.length} messages (${dateRange}) → 1 summary`);
-            } catch (error) {
-                console.error(`🗜️ Compaction error for user ${userData.userId}:`, error instanceof Error ? error.message : error);
+                    totalCompactions++;
+                    console.log(`🗜️ User ${userData.userId}: compacted ${run.messages.length} messages (${dateRange}) → 1 summary`);
+                } catch (error) {
+                    failed++;
+                    console.error(`🗜️ Compaction error for user ${userData.userId}:`, error instanceof Error ? error.message : error);
+                }
             }
         }
-    }
 
-    console.log(`🗜️ History compaction finished: ${totalCompactions} compaction(s) performed`);
-    return totalCompactions;
+        console.log(`🗜️ History compaction finished: ${totalCompactions} compaction(s) performed`);
+        return totalCompactions;
+    } catch (error) {
+        failed++;
+        throw error;
+    } finally {
+        recordEvent('history_compaction', failed ? 'error' : 'info', {
+            data: { outcome: failed ? 'failed' : totalCompactions ? 'done' : 'skipped', done: totalCompactions, skipped, failed },
+        });
+    }
 }

@@ -16,6 +16,60 @@ function generateShortId(): string {
 
 export {generateShortId};
 
+export function getBotState(key: string): string | null {
+    return (db.prepare('SELECT value FROM bot_state WHERE key=?').get(key) as { value: string } | undefined)?.value ?? null;
+}
+
+export function setBotState(key: string, value: string): void {
+    db.prepare(`INSERT INTO bot_state(key,value,updated_at) VALUES (?,?,?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`)
+        .run(key, value, new Date(Date.now()).toISOString());
+}
+
+export function isUserUnreachable(userId: number): boolean {
+    return !!(db.prepare('SELECT unreachable_at FROM users WHERE user_id=?').get(userId) as { unreachable_at: string | null } | undefined)?.unreachable_at;
+}
+
+/** Returns true only for the first failure after the user was reachable. */
+export function setUserUnreachable(userId: number, reason: string): boolean {
+    return db.transaction(() => {
+        db.prepare('INSERT OR IGNORE INTO users(user_id) VALUES (?)').run(userId);
+        return db.prepare(`UPDATE users SET unreachable_at=?,unreachable_reason=?
+            WHERE user_id=? AND unreachable_at IS NULL`).run(new Date(Date.now()).toISOString(), reason, userId).changes === 1;
+    })();
+}
+
+export function markReachable(userId: number): void {
+    db.prepare('UPDATE users SET unreachable_at=NULL,unreachable_reason=NULL WHERE user_id=?').run(userId);
+}
+
+export function noteInbound(userId: number): void {
+    db.transaction(() => {
+        db.prepare('UPDATE users SET unreachable_at=NULL,unreachable_reason=NULL,last_inbound_at=? WHERE user_id=?')
+            .run(new Date(Date.now()).toISOString(), userId);
+        db.prepare('UPDATE tasks SET unanswered_pings=0 WHERE user_id=?').run(userId);
+    })();
+}
+
+export function insertBotEvent(ts: string, type: string, level: string, userId: number | undefined, ref: string | undefined, data: string | null): void {
+    db.prepare('INSERT INTO bot_events(ts,type,level,user_id,ref,data) VALUES (?,?,?,?,?,?)')
+        .run(ts, type, level, userId ?? null, ref ?? null, data);
+}
+
+export function recentPollingEvent(since: string): { id: number; data: string } | undefined {
+    return db.prepare("SELECT id,data FROM bot_events WHERE type='polling_error' AND ts>? ORDER BY id DESC LIMIT 1")
+        .get(since) as { id: number; data: string } | undefined;
+}
+
+export function updateBotEventData(id: number, data: string): void {
+    db.prepare('UPDATE bot_events SET data=? WHERE id=?').run(data, id);
+}
+
+export function pruneBotEvents(now = Date.now()): number {
+    return db.prepare("DELETE FROM bot_events WHERE ts<? OR (type='ai_call' AND ts<?)")
+        .run(new Date(now - 90 * 86400000).toISOString(), new Date(now - 30 * 86400000).toISOString()).changes;
+}
+
 export type MessageHistory = {
     id: number;
     role: 'user' | 'assistant';
@@ -36,7 +90,7 @@ export type Routine = {
     createdAt: Date;
 };
 
-export type TaskStatus = 'pending' | 'completed' | 'failed' | 'needs_replanning';
+export type TaskStatus = 'pending' | 'completed' | 'failed' | 'needs_replanning' | 'cancelled';
 export type Task = {
     id: string;
     name: string;
@@ -264,7 +318,7 @@ const stmts = {
     // scheduled reminder, and needs_replanning is a reminder IN FLIGHT (the
     // tick marks it, then an AI call processes it) — deleting either silently
     // drops a reminder the user never got, and nothing re-surfaces it.
-    cleanupOldTasks: db.prepare(`DELETE FROM tasks WHERE user_id = ? AND status IN ('completed', 'failed')
+    cleanupOldTasks: db.prepare(`DELETE FROM tasks WHERE user_id = ? AND status IN ('completed', 'failed', 'cancelled')
         AND id NOT IN (SELECT id FROM tasks WHERE user_id = ? ORDER BY created_at DESC LIMIT ?)`),
 
     // Memory

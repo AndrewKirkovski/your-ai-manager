@@ -9,6 +9,7 @@ import {STYLE_SCAN_PROMPT} from './constants';
 import {ROUTE_EFFORT} from './aiProvider';
 import type {AIProvider} from './aiProvider';
 import {stripSystemTags} from './telegramFormat';
+import {recordEvent} from './eventLog';
 
 const STYLE_KEY = 'communication_style';
 const ADHD_KEY = 'adhd_reactions';
@@ -51,75 +52,89 @@ function extractTag(text: string, tag: string): string | null {
  */
 export async function runStyleScan(provider: AIProvider, model: string): Promise<number> {
     let scanned = 0;
-    const users = await getAllUsers();
-    console.log(`🎭 Style scan started for ${users.length} user(s)`);
+    let failed = 0, skipped = 0, unchanged = 0;
+    try {
+        const users = await getAllUsers();
+        console.log(`🎭 Style scan started for ${users.length} user(s)`);
 
-    for (const user of users) {
-        try {
-            const styleMem = await getUserMemoryRecord(user.userId, STYLE_KEY);
-            const adhdMem = await getUserMemoryRecord(user.userId, ADHD_KEY);
+        for (const user of users) {
+            try {
+                const styleMem = await getUserMemoryRecord(user.userId, STYLE_KEY);
+                const adhdMem = await getUserMemoryRecord(user.userId, ADHD_KEY);
 
-            // Reference time = older of the two updates. If either is missing, treat as epoch.
-            const styleTs = styleMem?.updatedAt?.toISOString() ?? EPOCH;
-            const adhdTs = adhdMem?.updatedAt?.toISOString() ?? EPOCH;
-            const referenceIso = styleTs < adhdTs ? styleTs : adhdTs;
+                // Reference time = older of the two updates. If either is missing, treat as epoch.
+                const styleTs = styleMem?.updatedAt?.toISOString() ?? EPOCH;
+                const adhdTs = adhdMem?.updatedAt?.toISOString() ?? EPOCH;
+                const referenceIso = styleTs < adhdTs ? styleTs : adhdTs;
 
-            const newCount = await countUserMessagesSince(user.userId, referenceIso);
-            if (newCount === 0) continue;
+                const newCount = await countUserMessagesSince(user.userId, referenceIso);
+                if (newCount === 0) { skipped++; continue; }
 
-            const messages = await getUserMessagesSince(user.userId, referenceIso, MAX_MESSAGES_PER_SCAN);
-            const sample = messages.map(m => userWordsInRow(m.content)).filter(Boolean);
-            if (sample.length < MIN_SAMPLE_ROWS || sample.join('').length < MIN_SAMPLE_CHARS) continue;
+                const messages = await getUserMessagesSince(user.userId, referenceIso, MAX_MESSAGES_PER_SCAN);
+                const sample = messages.map(m => userWordsInRow(m.content)).filter(Boolean);
+                if (sample.length < MIN_SAMPLE_ROWS || sample.join('').length < MIN_SAMPLE_CHARS) { skipped++; continue; }
 
-            const messagesText = sample.map(text => `- ${text}`).join('\n');
+                const messagesText = sample.map(text => `- ${text}`).join('\n');
 
-            const prompt = STYLE_SCAN_PROMPT(
-                messagesText,
-                styleMem?.value ?? null,
-                adhdMem?.value ?? null,
-            );
+                const prompt = STYLE_SCAN_PROMPT(
+                    messagesText,
+                    styleMem?.value ?? null,
+                    adhdMem?.value ?? null,
+                );
 
-            // Thinking counts toward maxTokens and can't be turned off on current models.
-            const response = await provider.completeChat({
-                model,
-                maxTokens: 6000,
-                effort: ROUTE_EFFORT['style-scan'],
-                messages: [{role: 'user', content: prompt}],
-            });
+                // Thinking counts toward maxTokens and can't be turned off on current models.
+                const response = await provider.completeChat({
+                    model,
+                    maxTokens: 6000,
+                    effort: ROUTE_EFFORT['style-scan'],
+                    messages: [{role: 'user', content: prompt}],
+                });
 
-            // Re-saving moves updated_at, so these messages aren't scanned again.
-            if (response.includes(NO_CHANGE_REPLY) && styleMem && adhdMem) {
-                await updateUserMemory(user.userId, STYLE_KEY, styleMem.value);
-                await updateUserMemory(user.userId, ADHD_KEY, adhdMem.value);
-                console.log(`🎭 User ${user.userId}: style scan found nothing new (${sample.length} sampled)`);
-                continue;
+                // Re-saving moves updated_at, so these messages aren't scanned again.
+                if (response.includes(NO_CHANGE_REPLY) && styleMem && adhdMem) {
+                    await updateUserMemory(user.userId, STYLE_KEY, styleMem.value);
+                    await updateUserMemory(user.userId, ADHD_KEY, adhdMem.value);
+                    console.log(`🎭 User ${user.userId}: style scan found nothing new (${sample.length} sampled)`);
+                    unchanged++;
+                    continue;
+                }
+
+                const newStyle = extractTag(response, 'communication_style');
+                const newAdhd = extractTag(response, 'adhd_reactions');
+                const styleOk = isAcceptableNote(newStyle, styleMem?.value);
+                const adhdOk = isAcceptableNote(newAdhd, adhdMem?.value);
+
+                if (styleOk) {
+                    await updateUserMemory(user.userId, STYLE_KEY, newStyle);
+                }
+                if (adhdOk) {
+                    await updateUserMemory(user.userId, ADHD_KEY, newAdhd);
+                }
+
+                if (styleOk || adhdOk) {
+                    scanned++;
+                    console.log(`🎭 User ${user.userId}: style scan updated (${newCount} new msgs, ${sample.length} sampled)`);
+                } else if (newStyle || newAdhd) {
+                    skipped++;
+                    console.warn(`🎭 User ${user.userId}: scan output much shorter than the prior notes, keeping them`);
+                } else {
+                    failed++;
+                    console.warn(`🎭 User ${user.userId}: scan returned no parseable tags`);
+                }
+            } catch (error) {
+                failed++;
+                console.error(`🎭 Style scan error for user ${user.userId}:`, error instanceof Error ? error.message : error);
             }
-
-            const newStyle = extractTag(response, 'communication_style');
-            const newAdhd = extractTag(response, 'adhd_reactions');
-            const styleOk = isAcceptableNote(newStyle, styleMem?.value);
-            const adhdOk = isAcceptableNote(newAdhd, adhdMem?.value);
-
-            if (styleOk) {
-                await updateUserMemory(user.userId, STYLE_KEY, newStyle);
-            }
-            if (adhdOk) {
-                await updateUserMemory(user.userId, ADHD_KEY, newAdhd);
-            }
-
-            if (styleOk || adhdOk) {
-                scanned++;
-                console.log(`🎭 User ${user.userId}: style scan updated (${newCount} new msgs, ${sample.length} sampled)`);
-            } else if (newStyle || newAdhd) {
-                console.warn(`🎭 User ${user.userId}: scan output much shorter than the prior notes, keeping them`);
-            } else {
-                console.warn(`🎭 User ${user.userId}: scan returned no parseable tags`);
-            }
-        } catch (error) {
-            console.error(`🎭 Style scan error for user ${user.userId}:`, error instanceof Error ? error.message : error);
         }
-    }
 
-    console.log(`🎭 Style scan finished: ${scanned} user(s) updated`);
-    return scanned;
+        console.log(`🎭 Style scan finished: ${scanned} user(s) updated`);
+        return scanned;
+    } catch (error) {
+        failed++;
+        throw error;
+    } finally {
+        recordEvent('style_scan', failed ? 'error' : 'info', {
+            data: { outcome: failed ? 'failed' : scanned || unchanged ? 'done' : 'skipped', done: scanned, unchanged, skipped, failed },
+        });
+    }
 }

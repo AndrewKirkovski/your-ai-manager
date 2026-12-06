@@ -8,6 +8,7 @@ import { AIService } from './aiService';
 import { getSystemPrompt, COLLISION_FIX_PROMPT } from './constants';
 import { getCurrentTime, formatDateHuman } from './dateUtils';
 import { stripSystemTags } from './telegramFormat';
+import { recordEvent } from './eventLog';
 
 // Mirrors index.ts — single bot-wide timezone.
 const BOT_TZ = process.env.TZ || 'Europe/Warsaw';
@@ -170,26 +171,33 @@ let fixerRunning = false;
  * RescheduleTaskPing/UpdateRoutine. */
 export async function runCollisionFixer(deps: CollisionFixerDeps): Promise<void> {
     if (fixerRunning) {
+        recordEvent('task_collision_fixer', 'info', { data: { outcome: 'skipped', done: 0, skipped: 1, failed: 0, reason: 'overlap' } });
         console.warn('🧭 [collision-fix] previous run still in progress, skipping this cycle');
         return;
     }
     fixerRunning = true;
+    const counts = { done: 0, skipped: 0, failed: 0 };
     try {
-        await runCollisionFixerCycle(deps);
+        await runCollisionFixerCycle(deps, counts);
+    } catch (error) {
+        counts.failed++;
+        throw error;
     } finally {
         fixerRunning = false;
+        recordEvent('task_collision_fixer', counts.failed ? 'error' : 'info', {
+            data: { outcome: counts.failed ? 'failed' : counts.done ? 'done' : 'skipped', ...counts },
+        });
     }
 }
 
-async function runCollisionFixerCycle(deps: CollisionFixerDeps): Promise<void> {
+async function runCollisionFixerCycle(deps: CollisionFixerDeps, counts: { done: number; skipped: number; failed: number }): Promise<void> {
     const now = getCurrentTime();
     const windowStart = now.plus({ minutes: WINDOW_START_BUFFER_MIN }).toJSDate();
     const windowEnd = now.plus({ hours: LOOKAHEAD_HOURS }).toJSDate();
     const users = await getAllUsers();
 
     for (const user of users) {
-        if (!user.chatId) continue;
-        if (!deps.isUserAllowed(user.userId)) continue;
+        if (!user.chatId || !deps.isUserAllowed(user.userId)) { counts.skipped++; continue; }
         try {
             const taskEvents: ScheduleEvent[] = (user.tasks ?? [])
                 .filter(t => t.status === 'pending' && t.pingAt >= windowStart && t.pingAt <= windowEnd)
@@ -213,7 +221,7 @@ async function runCollisionFixerCycle(deps: CollisionFixerDeps): Promise<void> {
 
             const clusters = clusterEvents([...taskEvents, ...routineEvents])
                 .filter(c => !userAttempts.has(clusterSignature(c)));
-            if (clusters.length === 0) continue;
+            if (clusters.length === 0) { counts.skipped++; continue; }
 
             console.log('🧭 [collision-fix] clusters found:', {
                 userId: user.userId,
@@ -250,6 +258,7 @@ async function runCollisionFixerCycle(deps: CollisionFixerDeps): Promise<void> {
                     }))
                     .filter(p => p.fresh.length >= 2 && isActionable(p.fresh));
                 if (freshPairs.length === 0) {
+                    counts.skipped++;
                     console.log('🧭 [collision-fix] clusters went stale in queue, skipping:', { userId: user.userId });
                     return;
                 }
@@ -288,6 +297,7 @@ async function runCollisionFixerCycle(deps: CollisionFixerDeps): Promise<void> {
                 });
 
                 // Mark attempted ONLY after a successful AI round trip.
+                counts.done++;
                 const doneMs = Date.now();
                 for (const p of freshPairs) {
                     userAttempts.set(clusterSignature(p.orig), doneMs + retryMsFor(p.orig));
@@ -299,6 +309,7 @@ async function runCollisionFixerCycle(deps: CollisionFixerDeps): Promise<void> {
                 });
             });
         } catch (error) {
+            counts.failed++;
             console.error('🧭 [collision-fix] user failed:', {
                 userId: user.userId,
                 error: error instanceof Error ? error.message : String(error),
