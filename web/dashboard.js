@@ -3,7 +3,7 @@ let dashboardLoading = false;
 let eventCursor = null;
 let eventPageBeforeId = null;
 let eventRequestSequence = 0;
-const dashboardTime = value => value == null ? 'Unknown' : new Date(value).toLocaleString('en-GB', {timeZone: 'Europe/Warsaw'});
+const dashboardTime = value => dashboardEscape(value == null ? 'Unknown' : new Date(value).toLocaleString('en-GB', {timeZone: 'Europe/Warsaw'}));
 const dashboardEscape = value => escapeHtml(String(value ?? ''));
 const dashTable = (headers, rows) => `<div class="overflow-x-auto"><table class="w-full text-sm"><thead><tr>${headers.map(h => `<th class="p-2 text-left">${h}</th>`).join('')}</tr></thead><tbody>${rows.join('') || `<tr><td class="p-2" colspan="${headers.length}">No data</td></tr>`}</tbody></table></div>`;
 const dashRow = values => `<tr class="border-b border-dark-border">${values.map(v => `<td class="p-2">${v}</td>`).join('')}</tr>`;
@@ -19,8 +19,8 @@ async function loadDashboard() {
         const integrityAge = health.integrity ? Date.now() - Date.parse(health.integrity.checkedAt) : Infinity;
         document.getElementById('dashHealth').innerHTML = [
             tile('AI provider', health.provider.down ? 'fail' : health.provider.lastSuccessAt ? 'ok' : 'warn', health.provider.down ? `Down since ${dashboardTime(health.provider.downSince)}` : `Last success: ${dashboardTime(health.provider.lastSuccessAt)}`),
-            tile('Telegram polling', health.telegram.pollingErrorsLastHour ? 'fail' : pollAge > 10 * 60000 ? 'warn' : 'ok', `Last update: ${dashboardTime(health.telegram.lastUpdateAt)}. Errors in last hour: ${health.telegram.pollingErrorsLastHour}`),
-            tile('LuxMed sidecar', health.luxmed.reachable ? 'ok' : 'fail', `${health.luxmed.reachable ? 'Reachable' : 'Unreachable'}, ${health.luxmed.latencyMs} ms`),
+            tile('Telegram polling', health.telegram.pollingErrorsLastHour ? 'fail' : pollAge > 10 * 60000 ? 'warn' : 'ok', `Last update: ${dashboardTime(health.telegram.lastUpdateAt)}. Errors in last hour: ${dashboardEscape(health.telegram.pollingErrorsLastHour)}`),
+            tile('LuxMed sidecar', health.luxmed.reachable ? 'ok' : 'fail', `${health.luxmed.reachable ? 'Reachable' : 'Unreachable'}, ${dashboardEscape(health.luxmed.latencyMs)} ms`),
             tile('Disk', health.disk.error ? 'fail' : health.disk.freeBytes < 1024 ** 3 ? 'warn' : 'ok', `${bytes(health.disk.freeBytes)} free`),
             tile('Database', health.database.error ? 'fail' : 'ok', `${bytes(health.database.bytes)} including WAL`),
             tile('Database integrity', !health.integrity ? 'warn' : health.integrity.result !== 'ok' ? 'fail' : integrityAge > 36 * 3600000 ? 'warn' : 'ok', health.integrity ? `${dashboardEscape(health.integrity.result)} at ${dashboardTime(health.integrity.checkedAt)}` : 'Waiting for the 04:30 Warsaw check'),
@@ -33,11 +33,11 @@ async function loadDashboard() {
         document.getElementById('dashOpenTasks').textContent = `Open tasks: ${reminders.openTasks.map(t => `${t.status} ${t.count}`).join(', ') || '0'}`;
         document.getElementById('dashUsers').innerHTML = dashTable(['User', 'Last inbound (Warsaw)', 'Silence', 'Reachability', 'Open tasks', 'Active routines'], users.users.map(user => dashRow([
             dashboardEscape(user.name), dashboardTime(user.lastInboundAt),
-            user.silencedAt ? `${dashboardTime(user.silencedAt)}: ${dashboardEscape(user.silenceReason)} <button class="bg-blue-600 px-3 py-1 rounded" data-resume="${user.userId}">Resume</button>` : 'Off',
-            user.unreachableAt ? `${dashboardTime(user.unreachableAt)}: ${dashboardEscape(user.unreachableReason)}` : 'Reachable', user.openTasks,
-            user.routines.map(r => `${dashboardEscape(r.name)}: unanswered ${r.unansweredStreak}; backoff ${dashboardTime(r.backoffUntil)}; last delivered ${dashboardTime(r.lastDeliveredAt)}`).join('<br>') || 'None',
+            user.silencedAt ? `${dashboardTime(user.silencedAt)}: ${dashboardEscape(user.silenceReason)} <button class="bg-blue-600 px-3 py-1 rounded" data-resume="${dashboardEscape(user.userId)}">Resume</button>` : 'Off',
+            user.unreachableAt ? `${dashboardTime(user.unreachableAt)}: ${dashboardEscape(user.unreachableReason)}` : 'Reachable', dashboardEscape(user.openTasks),
+            user.routines.map(r => `${dashboardEscape(r.name)}: unanswered ${dashboardEscape(r.unansweredStreak)}; backoff ${dashboardTime(r.backoffUntil)}; last delivered ${dashboardTime(r.lastDeliveredAt)}`).join('<br>') || 'None',
         ])));
-        document.getElementById('dashHistory').innerHTML = dashTable(['User', 'Rows', 'Compacted rows', 'Last compaction (Warsaw)', 'Daily rows'], history.users.map(user => dashRow([user.userId, user.rows, user.compactedRows, `${dashboardTime(user.lastCompactionAt)} ${dashboardEscape(user.lastCompaction?.data?.outcome ?? '')}`, wolfCharts.sparkline(`History rows for user ${user.userId}`, history.series.filter(row => row.userId === user.userId))])));
+        document.getElementById('dashHistory').innerHTML = dashTable(['User', 'Rows', 'Compacted rows', 'Last compaction (Warsaw)', 'Daily rows'], history.users.map(user => dashRow([dashboardEscape(user.userId), dashboardEscape(user.rows), dashboardEscape(user.compactedRows), `${dashboardTime(user.lastCompactionAt)} ${dashboardEscape(user.lastCompaction?.data?.outcome ?? '')}`, wolfCharts.sparkline(`History rows for user ${user.userId}`, history.series.filter(row => row.userId === user.userId))])));
         document.getElementById('dashError').textContent = '';
         if (eventPageBeforeId === null) await loadDashboardEvents(false);
     } catch (error) {
@@ -58,7 +58,7 @@ async function loadDashboardEvents(older) {
         eventPageBeforeId = beforeId;
         eventCursor = result.nextBeforeId;
         document.getElementById('dashEventsOlder').disabled = result.nextBeforeId === null;
-        const html = result.events.map(event => `<li class="border-b border-dark-border py-2"><span class="text-dark-muted">#${event.id} ${dashboardTime(event.ts)}</span> ${dashboardEscape(event.level)} ${dashboardEscape(event.type)} user ${dashboardEscape(event.userId ?? 'system')}<pre class="event-data">${dashboardEscape(JSON.stringify(event.data))}</pre></li>`).join('');
+        const html = result.events.map(event => `<li class="border-b border-dark-border py-2"><span class="text-dark-muted">#${dashboardEscape(event.id)} ${dashboardTime(event.ts)}</span> ${dashboardEscape(event.level)} ${dashboardEscape(event.type)} user ${dashboardEscape(event.userId ?? 'system')}<pre class="event-data">${dashboardEscape(JSON.stringify(event.data))}</pre></li>`).join('');
         document.getElementById('dashEvents').innerHTML = html || '<li>No events</li>';
     } catch (error) {
         if (requestSequence === eventRequestSequence) document.getElementById('dashError').textContent = `Events failed: ${error.message}`;

@@ -102,9 +102,9 @@ function renderTokenUsage(report, errMsg) {
         { label: '1y', days: 365 },
     ];
     const periodBtns = periods.map(p => `
-        <button data-token-days="${p.days}"
+        <button data-token-days="${escapeHtml(p.days)}"
             class="px-3 py-1 rounded text-xs ${tokenState.days === p.days ? 'bg-blue-600' : 'bg-dark-bg border border-dark-border hover:bg-dark-border'}">
-            ${p.label}
+            ${escapeHtml(p.label)}
         </button>
     `).join('');
 
@@ -116,7 +116,7 @@ function renderTokenUsage(report, errMsg) {
         <button data-token-scope="me"
             ${userId ? '' : 'disabled'}
             class="px-3 py-1 rounded text-xs ${tokenState.scope === 'me' ? 'bg-blue-600' : 'bg-dark-bg border border-dark-border hover:bg-dark-border'} ${userId ? '' : 'opacity-50 cursor-not-allowed'}">
-            User${userId ? ` ${userId}` : ''}
+            User${userId ? ` ${escapeHtml(userId)}` : ''}
         </button>
     `;
 
@@ -141,11 +141,11 @@ function renderTokenUsage(report, errMsg) {
             .map(([name, v]) => `
                 <tr class="border-b border-dark-border">
                     <td class="py-1 px-2 font-mono text-xs">${escapeHtml(name)}</td>
-                    <td class="py-1 px-2 text-right">${fmt(v.input)}</td>
-                    <td class="py-1 px-2 text-right">${fmt(v.output)}</td>
-                    <td class="py-1 px-2 text-right">${fmt(v.input + v.output)}</td>
-                    <td class="py-1 px-2 text-right text-green-400">${fmtUsd(v.cost_usd)}</td>
-                    <td class="py-1 px-2 text-right text-dark-muted">${fmt(v.count)}</td>
+                    <td class="py-1 px-2 text-right">${escapeHtml(fmt(v.input))}</td>
+                    <td class="py-1 px-2 text-right">${escapeHtml(fmt(v.output))}</td>
+                    <td class="py-1 px-2 text-right">${escapeHtml(fmt(v.input + v.output))}</td>
+                    <td class="py-1 px-2 text-right text-green-400">${escapeHtml(fmtUsd(v.cost_usd))}</td>
+                    <td class="py-1 px-2 text-right text-dark-muted">${escapeHtml(fmt(v.count))}</td>
                 </tr>
             `).join('');
 
@@ -157,11 +157,11 @@ function renderTokenUsage(report, errMsg) {
                         ${escapeHtml(name)}
                         ${v.priced ? '' : '<span class="ml-1 text-yellow-400 text-xs" title="No price entry in pricing.ts — cost = 0">⚠</span>'}
                     </td>
-                    <td class="py-1 px-2 text-right">${fmt(v.input)}</td>
-                    <td class="py-1 px-2 text-right">${fmt(v.output)}</td>
-                    <td class="py-1 px-2 text-right">${fmt(v.input + v.output)}</td>
-                    <td class="py-1 px-2 text-right text-green-400">${fmtUsd(v.cost_usd)}</td>
-                    <td class="py-1 px-2 text-right text-dark-muted">${fmt(v.count)}</td>
+                    <td class="py-1 px-2 text-right">${escapeHtml(fmt(v.input))}</td>
+                    <td class="py-1 px-2 text-right">${escapeHtml(fmt(v.output))}</td>
+                    <td class="py-1 px-2 text-right">${escapeHtml(fmt(v.input + v.output))}</td>
+                    <td class="py-1 px-2 text-right text-green-400">${escapeHtml(fmtUsd(v.cost_usd))}</td>
+                    <td class="py-1 px-2 text-right text-dark-muted">${escapeHtml(fmt(v.count))}</td>
                 </tr>
             `).join('');
 
@@ -175,13 +175,13 @@ function renderTokenUsage(report, errMsg) {
                 const outPct = (d.output / maxTotal) * 100;
                 return `
                     <div class="flex items-center gap-2 text-xs">
-                        <span class="font-mono text-dark-muted w-20 shrink-0">${d.date}</span>
+                        <span class="font-mono text-dark-muted w-20 shrink-0">${escapeHtml(d.date)}</span>
                         <div class="flex-1 h-4 bg-dark-bg rounded overflow-hidden flex">
-                            <div class="bg-blue-500" data-width="${inPct}" title="in: ${fmt(d.input)}"></div>
-                            <div class="bg-purple-500" data-width="${outPct}" title="out: ${fmt(d.output)}"></div>
+                            <div class="bg-blue-500" data-width="${escapeHtml(inPct)}" title="in: ${escapeHtml(fmt(d.input))}"></div>
+                            <div class="bg-purple-500" data-width="${escapeHtml(outPct)}" title="out: ${escapeHtml(fmt(d.output))}"></div>
                         </div>
-                        <span class="font-mono w-24 text-right shrink-0">${fmt(total)}</span>
-                        <span class="font-mono w-12 text-right text-dark-muted shrink-0">${fmt(d.count)}</span>
+                        <span class="font-mono w-24 text-right shrink-0">${escapeHtml(fmt(total))}</span>
+                        <span class="font-mono w-12 text-right text-dark-muted shrink-0">${escapeHtml(fmt(d.count))}</span>
                     </div>
                 `;
             }).join('');
@@ -201,23 +201,23 @@ function renderTokenUsage(report, errMsg) {
             <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3 mb-4">
                 <div class="bg-dark-bg rounded p-3">
                     <div class="text-xs text-dark-muted">Input</div>
-                    <div class="text-lg font-semibold text-blue-400">${fmt(report.input_tokens)}</div>
+                    <div class="text-lg font-semibold text-blue-400">${escapeHtml(fmt(report.input_tokens))}</div>
                 </div>
                 <div class="bg-dark-bg rounded p-3">
                     <div class="text-xs text-dark-muted">Output</div>
-                    <div class="text-lg font-semibold text-purple-400">${fmt(report.output_tokens)}</div>
+                    <div class="text-lg font-semibold text-purple-400">${escapeHtml(fmt(report.output_tokens))}</div>
                 </div>
                 <div class="bg-dark-bg rounded p-3">
                     <div class="text-xs text-dark-muted">Total</div>
-                    <div class="text-lg font-semibold">${fmt(report.total_tokens)}</div>
+                    <div class="text-lg font-semibold">${escapeHtml(fmt(report.total_tokens))}</div>
                 </div>
                 <div class="bg-dark-bg rounded p-3">
                     <div class="text-xs text-dark-muted">Cost (≈)</div>
-                    <div class="text-lg font-semibold text-green-400">${fmtUsd(report.cost_usd)}</div>
+                    <div class="text-lg font-semibold text-green-400">${escapeHtml(fmtUsd(report.cost_usd))}</div>
                 </div>
                 <div class="bg-dark-bg rounded p-3">
                     <div class="text-xs text-dark-muted">Requests</div>
-                    <div class="text-lg font-semibold">${fmt(report.request_count)}</div>
+                    <div class="text-lg font-semibold">${escapeHtml(fmt(report.request_count))}</div>
                 </div>
             </div>
             ${purposeRows ? `
@@ -571,18 +571,18 @@ function renderStickerCard(e) {
     if (!e.hasImage) {
         imageEl = `<div class="${thumbBox} flex items-center justify-center text-dark-muted text-[10px]">no file</div>`;
     } else if (e.kind === 'video_sticker') {
-        imageEl = `<video src="${imgUrl}" class="${thumbBox}" autoplay loop muted playsinline></video>`;
+        imageEl = `<video src="${escapeHtml(imgUrl)}" class="${thumbBox}" autoplay loop muted playsinline></video>`;
     } else {
         // <img> handles PNG/WebP/JPEG/GIF and the server-rendered TGS-as-PNG.
         // Custom emojis can ALSO be WebM (animated) which <img> can't decode —
         // on error, swap to a <video> with the same src so all formats work.
-        imageEl = `<img src="${imgUrl}" alt="" loading="lazy" class="${thumbBox}" data-video-fallback>`;
+        imageEl = `<img src="${escapeHtml(imgUrl)}" alt="" loading="lazy" class="${thumbBox}" data-video-fallback>`;
     }
 
     const emojiCell = (e.emojis || []).map(escapeHtml).join('') || '<span class="text-dark-muted text-[10px]">—</span>';
     const correctedBadge = `<span data-field="corrected-badge" class="px-1.5 rounded bg-yellow-700 text-yellow-100 text-[10px] ${e.userCorrected ? '' : 'hidden'}" title="user-corrected">✎</span>`;
     return `
-        <div id="${id}" class="border-b border-dark-border py-2 flex gap-3 items-start">
+        <div id="${escapeHtml(id)}" class="border-b border-dark-border py-2 flex gap-3 items-start">
             <!-- thumbnail column, hover-zooms in place -->
             <div class="shrink-0 w-16">${imageEl}</div>
 
@@ -591,10 +591,10 @@ function renderStickerCard(e) {
                 <!-- meta row: emojis, kind, pack, badges, used, condense, save -->
                 <div class="flex items-center gap-2 text-xs flex-wrap">
                     <span class="text-base leading-none">${emojiCell}</span>
-                    <span class="px-1.5 py-0.5 bg-dark-bg rounded text-dark-muted">${stickerKindLabel(e.kind)}</span>
+                    <span class="px-1.5 py-0.5 bg-dark-bg rounded text-dark-muted">${escapeHtml(stickerKindLabel(e.kind))}</span>
                     ${e.setName ? `<span class="text-dark-muted truncate max-w-[16rem]" title="${escapeHtml(e.setName)}">${escapeHtml(e.setName)}</span>` : ''}
                     ${correctedBadge}
-                    <span class="text-dark-muted ml-auto">used ${e.usedCount}×</span>
+                    <span class="text-dark-muted ml-auto">used ${escapeHtml(e.usedCount)}×</span>
                     <span data-field="status" class="text-dark-muted"></span>
                     <!-- refine buttons: hidden until a condense SUGGESTION exists
                          (lastSuggestions is set only on success — condenseOriginals
@@ -622,9 +622,9 @@ function renderStickerCard(e) {
                 <textarea data-field="description" ${condenseInFlight.has(e.cacheKey) ? 'disabled' : ''}
                     class="bg-dark-bg border border-dark-border rounded px-2 py-1 text-xs w-full resize-y min-h-[2.25rem] max-h-48 overflow-y-auto"
                     rows="2" placeholder="description"
-                    data-sticker-resize>${escapeHtml(e.description || '')}</textarea>
+                    data-sticker-resize>${escapeTextified(e.description || '')}</textarea>
                 <!-- short tag row -->
-                <input data-field="shortTag" type="text" value="${escapeHtml(e.shortTag || '')}"
+                <input data-field="shortTag" type="text" value="${escapeTextified(e.shortTag || '')}"
                     class="bg-dark-bg border border-dark-border rounded px-2 py-1 text-xs w-full"
                     placeholder="short tag">
             </div>
@@ -660,7 +660,7 @@ function renderStickerEditor() {
         const filterNote = (stickerState.q || stickerState.kind) ? ' matching' : '';
         const errChip = errMsg
             ? `<span class="text-xs text-red-400">load failed</span>`
-            : `<span class="text-xs text-dark-muted font-normal">(${stickerState.total}${filterNote})</span>`;
+            : `<span class="text-xs text-dark-muted font-normal">(${escapeHtml(stickerState.total)}${filterNote})</span>`;
         document.getElementById('stickerEditor').innerHTML = `
             <div class="bg-dark-card border border-dark-border rounded-lg px-4 py-2 flex items-center justify-between">
                 <h2 class="text-lg font-semibold">🎴 Stickers &amp; Emoji ${errChip}</h2>
@@ -680,7 +680,7 @@ function renderStickerEditor() {
     const kindSelect = `
         <select data-sticker-kind
             class="bg-dark-bg border border-dark-border rounded px-2 py-1 text-xs">
-            ${kindOpts.map(o => `<option value="${o.value}" ${stickerState.kind === o.value ? 'selected' : ''}>${o.label}</option>`).join('')}
+            ${kindOpts.map(o => `<option value="${escapeHtml(o.value)}" ${stickerState.kind === o.value ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}
         </select>
     `;
     const searchInput = `
@@ -694,7 +694,7 @@ function renderStickerEditor() {
     const pageEnd = Math.min(stickerState.total, stickerState.offset + stickerState.entries.length);
     const pager = `
         <div class="flex items-center gap-2 text-xs text-dark-muted">
-            <span>${pageStart}–${pageEnd} of ${stickerState.total}</span>
+            <span>${escapeHtml(pageStart)}–${escapeHtml(pageEnd)} of ${escapeHtml(stickerState.total)}</span>
             <button data-action="stickerPrev" ${stickerState.offset === 0 ? 'disabled' : ''}
                 class="bg-dark-bg border border-dark-border rounded px-2 py-1 ${stickerState.offset === 0 ? 'opacity-50 cursor-not-allowed' : 'hover:bg-dark-border'}">←</button>
             <button data-action="stickerNext" ${(stickerState.offset + stickerState.limit) >= stickerState.total ? 'disabled' : ''}
@@ -792,7 +792,7 @@ function renderGoal() {
     return `
         <div class="bg-dark-card border border-dark-border rounded-lg p-4">
             <h2 class="text-lg font-semibold mb-2">Goal</h2>
-            <p class="text-dark-muted">${currentUser.goal || 'No goal set'}</p>
+            <p class="text-dark-muted">${escapeTextified(currentUser.goal || 'No goal set')}</p>
         </div>
     `;
 }
@@ -816,23 +816,23 @@ function renderTasks() {
     };
 
     const rows = currentUser.tasks.map((t, i) => `
-        <tr class="border-b border-dark-border" id="task-${t.id}">
+        <tr class="border-b border-dark-border" id="task-${escapeHtml(t.id)}">
             <td class="py-2 px-2">
-                <span class="px-2 py-1 rounded text-xs ${statusColors[t.status] || 'bg-gray-600'}">${t.status}</span>
+                <span class="px-2 py-1 rounded text-xs ${escapeHtml(statusColors[t.status] || 'bg-gray-600')}">${escapeHtml(t.status)}</span>
             </td>
             <td class="py-2 px-2">
-                <input type="text" value="${escapeHtml(t.name)}"
+                <input type="text" value="${escapeTextified(t.name)}"
                     class="bg-transparent border-b border-transparent hover:border-dark-border focus:border-blue-500 outline-none w-full"
-                    data-task-id="${t.id}" data-field="name" data-update-task="${escapeHtml(t.id)}" data-update-field="name">
+                    data-task-id="${escapeHtml(t.id)}" data-field="name" data-update-task="${escapeHtml(t.id)}" data-update-field="name">
             </td>
             <td class="py-2 px-2 text-sm text-dark-muted">
-                ${t.pingAt ? new Date(t.pingAt).toLocaleString('en-GB', {timeZone: 'Europe/Warsaw'}) : '-'}
+                ${escapeHtml(t.pingAt ? new Date(t.pingAt).toLocaleString('en-GB', {timeZone: 'Europe/Warsaw'}) : '-')}
             </td>
             <td class="py-2 px-2">
                 <select class="bg-dark-bg border border-dark-border rounded px-2 py-1 text-xs"
                     data-update-task="${escapeHtml(t.id)}" data-update-field="status">
                     ${['pending', 'completed', 'failed', 'needs_replanning', 'cancelled'].map(s =>
-                        `<option value="${s}" ${t.status === s ? 'selected' : ''}>${s}</option>`
+                        `<option value="${escapeHtml(s)}" ${t.status === s ? 'selected' : ''}>${escapeHtml(s)}</option>`
                     ).join('')}
                 </select>
             </td>
@@ -841,7 +841,7 @@ function renderTasks() {
 
     return `
         <div class="bg-dark-card border border-dark-border rounded-lg p-4">
-            <h2 class="text-lg font-semibold mb-3">Tasks (${currentUser.tasks.length})</h2>
+            <h2 class="text-lg font-semibold mb-3">Tasks (${escapeHtml(currentUser.tasks.length)})</h2>
             <div class="overflow-x-auto">
                 <table class="w-full text-sm">
                     <thead>
@@ -877,18 +877,18 @@ function renderRoutines() {
                     ${r.isActive ? 'active' : 'inactive'}
                 </span>
             </td>
-            <td class="py-2 px-2">${escapeHtml(r.name)}</td>
-            <td class="py-2 px-2 text-dark-muted font-mono text-xs">${r.cron}</td>
+            <td class="py-2 px-2">${escapeTextified(r.name)}</td>
+            <td class="py-2 px-2 text-dark-muted font-mono text-xs">${escapeHtml(r.cron)}</td>
             <td class="py-2 px-2 text-sm">
-                <span class="text-green-400">${r.stats?.completed || 0}</span> /
-                <span class="text-red-400">${r.stats?.failed || 0}</span>
+                <span class="text-green-400">${escapeHtml(r.stats?.completed || 0)}</span> /
+                <span class="text-red-400">${escapeHtml(r.stats?.failed || 0)}</span>
             </td>
         </tr>
     `).join('');
 
     return `
         <div class="bg-dark-card border border-dark-border rounded-lg p-4">
-            <h2 class="text-lg font-semibold mb-3">Routines (${currentUser.routines.length}) <span class="text-dark-muted text-sm font-normal">read-only</span></h2>
+            <h2 class="text-lg font-semibold mb-3">Routines (${escapeHtml(currentUser.routines.length)}) <span class="text-dark-muted text-sm font-normal">read-only</span></h2>
             <div class="overflow-x-auto">
                 <table class="w-full text-sm">
                     <thead>
@@ -920,9 +920,9 @@ function renderMemory() {
 
     const rows = entries.map(([key, value]) => `
         <tr class="border-b border-dark-border">
-            <td class="py-2 px-2 font-mono text-sm text-blue-400">${escapeHtml(key)}</td>
+            <td class="py-2 px-2 font-mono text-sm text-blue-400">${escapeTextified(key)}</td>
             <td class="py-2 px-2">
-                <input type="text" value="${escapeHtml(value)}"
+                <input type="text" value="${escapeTextified(value)}"
                     class="bg-transparent border-b border-transparent hover:border-dark-border focus:border-blue-500 outline-none w-full"
                     data-memory-key="${escapeHtml(key)}">
             </td>
@@ -931,7 +931,7 @@ function renderMemory() {
 
     return `
         <div class="bg-dark-card border border-dark-border rounded-lg p-4">
-            <h2 class="text-lg font-semibold mb-3">Memory (${entries.length})</h2>
+            <h2 class="text-lg font-semibold mb-3">Memory (${escapeHtml(entries.length)})</h2>
             <table class="w-full text-sm">
                 <thead>
                     <tr class="text-left text-dark-muted border-b border-dark-border">
@@ -958,16 +958,16 @@ function renderStats() {
 
     const rows = currentUser.stats.map(s => `
         <tr class="border-b border-dark-border">
-            <td class="py-2 px-2 font-medium">${escapeHtml(s.name)}</td>
-            <td class="py-2 px-2">${s.lastValue != null ? s.lastValue : '—'}${s.unit ? ' ' + escapeHtml(s.unit) : ''}</td>
-            <td class="py-2 px-2 text-dark-muted">${s.totalEntries}</td>
-            <td class="py-2 px-2 text-dark-muted text-xs">${s.lastRecorded ? new Date(s.lastRecorded).toLocaleString('en-GB', {timeZone: 'Europe/Warsaw'}) : '—'}</td>
+            <td class="py-2 px-2 font-medium">${escapeTextified(s.name)}</td>
+            <td class="py-2 px-2">${escapeHtml(s.lastValue != null ? s.lastValue : '—')}${s.unit ? ' ' + escapeTextified(s.unit) : ''}</td>
+            <td class="py-2 px-2 text-dark-muted">${escapeHtml(s.totalEntries)}</td>
+            <td class="py-2 px-2 text-dark-muted text-xs">${escapeHtml(s.lastRecorded ? new Date(s.lastRecorded).toLocaleString('en-GB', {timeZone: 'Europe/Warsaw'}) : '—')}</td>
         </tr>
     `).join('');
 
     return `
         <div class="bg-dark-card border border-dark-border rounded-lg p-4">
-            <h2 class="text-lg font-semibold mb-3">📊 Stats (${currentUser.stats.length}) <span class="text-dark-muted text-sm font-normal">read-only</span></h2>
+            <h2 class="text-lg font-semibold mb-3">📊 Stats (${escapeHtml(currentUser.stats.length)}) <span class="text-dark-muted text-sm font-normal">read-only</span></h2>
             <table class="w-full text-sm">
                 <thead>
                     <tr class="text-left text-dark-muted border-b border-dark-border">
@@ -996,17 +996,17 @@ function renderImages() {
 
     const rows = currentUser.images.map((img, i) => `
         <tr class="border-b border-dark-border">
-            <td class="py-2 px-2 text-dark-muted">${i}</td>
+            <td class="py-2 px-2 text-dark-muted">${escapeHtml(i)}</td>
             <td class="py-2 px-2 font-mono text-xs truncate max-w-[200px]">${escapeHtml(img.fileId)}</td>
             <td class="py-2 px-2 text-sm">${escapeHtml(img.caption) || '<span class="text-dark-muted">—</span>'}</td>
             <td class="py-2 px-2 text-sm truncate max-w-[250px]">${escapeHtml(img.description) || '—'}</td>
-            <td class="py-2 px-2 text-dark-muted text-xs">${new Date(img.timestamp).toLocaleString('en-GB', {timeZone: 'Europe/Warsaw'})}</td>
+            <td class="py-2 px-2 text-dark-muted text-xs">${escapeHtml(new Date(img.timestamp).toLocaleString('en-GB', {timeZone: 'Europe/Warsaw'}))}</td>
         </tr>
     `).join('');
 
     return `
         <div class="bg-dark-card border border-dark-border rounded-lg p-4">
-            <h2 class="text-lg font-semibold mb-3">🖼️ Recent Images (${currentUser.images.length}) <span class="text-dark-muted text-sm font-normal">read-only</span></h2>
+            <h2 class="text-lg font-semibold mb-3">🖼️ Recent Images (${escapeHtml(currentUser.images.length)}) <span class="text-dark-muted text-sm font-normal">read-only</span></h2>
             <div class="overflow-x-auto">
                 <table class="w-full text-sm">
                     <thead>
@@ -1037,19 +1037,19 @@ function renderMessages() {
     }
 
     const rows = currentUser.messages.map(m => `
-        <div class="border-b border-dark-border py-3" id="msg-${m.id}">
+        <div class="border-b border-dark-border py-3" id="msg-${escapeHtml(m.id)}">
             <div class="flex items-start gap-3">
                 <span class="px-2 py-1 rounded text-xs ${m.role === 'user' ? 'bg-blue-600' : 'bg-green-600'} shrink-0">
-                    ${m.role}
+                    ${escapeHtml(m.role)}
                 </span>
                 <div class="flex-1 min-w-0">
                     <textarea
                         class="bg-transparent border border-transparent hover:border-dark-border focus:border-blue-500 outline-none w-full resize-none rounded p-1 overflow-hidden"
                         rows="1"
-                        data-message-id="${m.id}"
+                        data-message-id="${escapeHtml(m.id)}"
                     >${escapeHtml(m.content)}</textarea>
                     <div class="text-xs text-dark-muted mt-1">
-                        ${m.timestamp ? new Date(m.timestamp).toLocaleString('en-GB', {timeZone: 'Europe/Warsaw'}) : ''}
+                        ${escapeHtml(m.timestamp ? new Date(m.timestamp).toLocaleString('en-GB', {timeZone: 'Europe/Warsaw'}) : '')}
                     </div>
                 </div>
             </div>
@@ -1058,7 +1058,7 @@ function renderMessages() {
 
     return `
         <div class="bg-dark-card border border-dark-border rounded-lg p-4">
-            <h2 class="text-lg font-semibold mb-3">Messages (${currentUser.messages.length})</h2>
+            <h2 class="text-lg font-semibold mb-3">Messages (${escapeHtml(currentUser.messages.length)})</h2>
             <div>${rows}</div>
         </div>
     `;
@@ -1120,8 +1120,18 @@ function showSaved(elementId) {
     }
 }
 
+// textify stores escaped text. Decode one layer, then escape for the HTML context.
+function escapeTextified(str) {
+    return escapeHtml(String(str ?? '')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&amp;/g, '&'));
+}
+
 function escapeHtml(str) {
-    if (!str) return '';
+    if (str == null) return '';
     return String(str)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')

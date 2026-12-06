@@ -14,6 +14,111 @@ const {settleRemindedTask} = await import('../tools.tasks.ts');
 const db = (await import('../database.ts')).default;
 const now = Date.now();
 
+test('admin templates escape goals, attributes, statuses and counters as text', async () => {
+    const elements = new Map<string, {hidden: boolean; innerHTML: string; textContent: string; addEventListener: () => void}>();
+    const element = (id: string) => {
+        if (!elements.has(id)) elements.set(id, {hidden: true, innerHTML: '', textContent: '', addEventListener() {}});
+        return elements.get(id)!;
+    };
+    const payload = `"'><h1>нажми & x</h1>`;
+    const escaped = '&quot;&#39;&gt;&lt;h1&gt;нажми &amp; x&lt;/h1&gt;';
+    const responses: Record<string, unknown> = {
+        health: {telegram: {}, provider: {}, luxmed: {}, disk: {}, database: {}},
+        spend: {users: {}, totals: {}, global: {}, series: []}, reminders: {series: [], openTasks: []},
+        users: {users: [{name: payload, userId: payload, silencedAt: now, silenceReason: payload, openTasks: payload,
+            routines: [{name: payload, unansweredStreak: payload}]}]},
+        history: {users: [{userId: payload, rows: payload, compactedRows: payload}], series: []},
+        events: {events: [{id: payload, level: payload, type: payload, userId: payload}], nextBeforeId: null},
+    };
+    const context = vm.createContext({
+        document: {visibilityState: 'visible', getElementById: element, querySelectorAll: () => [], addEventListener() {}},
+        MutationObserver: class {observe() {}}, setTimeout() {}, setInterval() {},
+        URLSearchParams, FormData: class { *[Symbol.iterator]() {} },
+        wolfCharts: {stackedBar: () => '', sparkline: () => ''},
+        api: async (path: string) => ({json: async () => responses[new URL(path, 'http://localhost').pathname.split('/').at(-1)!]}),
+        fixtureUser: {goal: '<a href="https://evil.example">нажми</a><h1>x</h1>',
+            tasks: [{id: payload, name: payload, status: payload}],
+            routines: [{name: payload, cron: payload, stats: {completed: payload, failed: payload}}],
+            stats: [{name: payload, lastValue: payload, totalEntries: payload}],
+            messages: [{id: payload, role: payload, content: payload}], images: [], memory: {}},
+        fixtureSticker: {cacheKey: payload, kind: payload, usedCount: payload},
+    });
+    // Use the same VM loading pattern as the dashboard refresh tests below.
+    vm.runInContext(await readFile(new URL('../web/app.js', import.meta.url), 'utf8'), context);
+    vm.runInContext('currentUser = fixtureUser; renderContent()', context);
+    const html = element('content').innerHTML;
+    assert.ok(html.includes('&lt;a href=&quot;https://evil.example&quot;&gt;нажми&lt;/a&gt;&lt;h1&gt;x&lt;/h1&gt;'));
+    assert.ok(html.includes(`id="task-${escaped}"`));
+    assert.ok(html.includes(`data-message-id="${escaped}"`));
+    assert.ok(html.includes(`>${escaped}</span>`));
+    assert.ok(html.includes(`>${escaped}</td>`));
+    assert.doesNotMatch(html, /<h1>|<a href=/);
+    const sticker = vm.runInContext('renderStickerCard(fixtureSticker)', context);
+    assert.ok(sticker.includes(`used ${escaped}×`));
+    assert.doesNotMatch(sticker, /<h1>/);
+    assert.equal(vm.runInContext('escapeHtml(0)', context), '0');
+    assert.equal(vm.runInContext('escapeHtml(null)', context), '');
+    vm.runInContext(await readFile(new URL('../web/dashboard.js', import.meta.url), 'utf8'), context);
+    await vm.runInContext('loadDashboard()', context);
+    assert.equal(element('dashError').textContent, '');
+    assert.ok(element('dashUsers').innerHTML.includes(`data-resume="${escaped}"`));
+    assert.ok(element('dashUsers').innerHTML.includes(`unanswered ${escaped}`));
+    assert.ok(element('dashHistory').innerHTML.includes(`<td class="p-2">${escaped}</td>`));
+    for (const id of ['dashUsers', 'dashHistory', 'dashEvents']) {
+        assert.ok(element(id).innerHTML.includes(escaped), id);
+        assert.doesNotMatch(element(id).innerHTML, /<h1>/);
+    }
+});
+
+test('admin textified fields display raw and escaped storage forms without activating markup', async () => {
+    const element = () => ({addEventListener() {}});
+    const context = vm.createContext({
+        document: {getElementById: element, querySelectorAll: () => [], addEventListener() {}},
+        MutationObserver: class {observe() {}},
+    });
+    vm.runInContext(await readFile(new URL('../web/app.js', import.meta.url), 'utf8'), context);
+    const raw = `R&D <img src=x onerror=alert(1)> "quoted" 'single' >`;
+    const escaped = 'R&amp;D &lt;img src=x onerror=alert(1)&gt; &quot;quoted&quot; &#39;single&#39; &gt;';
+    for (const stored of [raw, escaped]) {
+        context.fixtureUser = {goal: stored, tasks: [{id: 'task', name: stored}],
+            routines: [{name: stored}], stats: [{name: stored, unit: stored, lastValue: 1}],
+            memory: {[stored]: stored}};
+        context.fixtureSticker = {cacheKey: 'sticker', description: stored, shortTag: stored};
+        vm.runInContext('currentUser = fixtureUser', context);
+        const goal = vm.runInContext('renderGoal()', context);
+        assert.ok(goal.includes(`>${escaped}</p>`));
+        const tasks = vm.runInContext('renderTasks()', context);
+        assert.ok(tasks.includes(`value="${escaped}"`));
+        const routines = vm.runInContext('renderRoutines()', context);
+        assert.ok(routines.includes(`>${escaped}</td>`));
+        const stats = vm.runInContext('renderStats()', context);
+        assert.ok(stats.includes(`>${escaped}</td>`));
+        assert.ok(stats.includes(`>1 ${escaped}</td>`));
+        const memory = vm.runInContext('renderMemory()', context);
+        assert.ok(memory.includes(`>${escaped}</td>`));
+        assert.ok(memory.includes(`value="${escaped}"`));
+        // Keep the stored key as the update identifier even when its label is decoded.
+        context.storedKey = stored;
+        assert.ok(memory.includes(`data-memory-key="${vm.runInContext('escapeHtml(storedKey)', context)}"`));
+        const sticker = vm.runInContext('renderStickerCard(fixtureSticker)', context);
+        assert.ok(sticker.includes(`>${escaped}</textarea>`));
+        assert.ok(sticker.includes(`value="${escaped}"`));
+        for (const html of [goal, tasks, routines, stats, memory, sticker]) {
+            assert.doesNotMatch(html, /<img|<script/);
+        }
+    }
+    for (const [stored, expected] of [
+        ['R&amp;D', 'R&amp;D'],
+        ['&amp;lt;img&amp;gt;', '&amp;lt;img&amp;gt;'],
+        ['&nbsp; &#60; &#x3c; &AMP;', '&amp;nbsp; &amp;#60; &amp;#x3c; &amp;AMP;'],
+        ['', 'No goal set'],
+    ]) {
+        context.fixtureUser = {goal: stored};
+        vm.runInContext('currentUser = fixtureUser', context);
+        assert.ok(vm.runInContext('renderGoal()', context).includes(`>${expected}</p>`), stored);
+    }
+});
+
 test('dashboard routes expose health, spend, reminders, routines, history and filtered paged events', async () => {
     await store.setUser(blankUser(42));
     await store.addMessageToHistory(42, 'assistant', '<system>Compacted summary of old messages');
