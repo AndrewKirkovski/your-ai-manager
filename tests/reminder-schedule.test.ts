@@ -230,41 +230,50 @@ test('the summarizer is no longer told to keep counts', () => {
 });
 
 test('chat context asks for action reminders but leaves queued heads-up tasks to their reminder', async () => {
-    const {userId, id} = await task({status: 'needs_replanning', name: 'action reminder'});
-    await addUserTask(userId, {
-        ...(await getTask(userId, id))!, id: 'queued-heads-up', name: 'heads-up reminder', requiresAction: false,
-    });
-    const source = ts.createSourceFile('index.ts', await readFile(new URL('../index.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
-    const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'getCurrentInfo');
-    assert.ok(declaration);
-    const code = ts.transpileModule(declaration.getText(source), {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText;
-    const store = await import('../userStore.ts');
-    const {fireDueRoutine, routineBaseInterval} = await import('../routineSchedule.ts');
-    const routine = {id: 'context-routine', name: 'Проверка', cron: '0 9 * * *', defaultAnnoyance: 'low' as const,
-        requiresAction: false, isActive: true, stats: {completed: 0, failed: 0}, createdAt: NOW};
-    await store.addUserRoutine(userId, routine);
-    const fired = fireDueRoutine(userId, routine, new Date('2026-11-05T08:00:00Z'))!;
-    await settleRemindedTask(userId, fired.id, new Date('2026-11-05T08:00:00Z'));
-    fireDueRoutine(userId, routine, new Date('2026-11-06T08:00:00Z'));
-    store.setProactiveSilence(userId, true, 'test');
-    const getCurrentInfo = vm.runInNewContext(`${code}\ngetCurrentInfo`, {
-        console, getUser: store.getUser, getAllRoutines: store.getAllRoutines, getAllTasks: store.getAllTasks,
-        proactiveSilence: store.proactiveSilence,
-        routineBaseInterval,
-        SILENCE_NOTE: (await import('../tools.silence.ts')).SILENCE_NOTE,
-        getTodayStats: async () => [], getAllUserMemoryRecords: async () => ({}),
-        stripSystemTags: (text: string) => text, formatMemoryBlock: () => '',
-        formatDateHuman: (date: Date) => date.toISOString(), formatDateWithOffset: (date: Date) => date.toISOString(),
-    });
-    const context = await getCurrentInfo(userId);
-    assert.match(context, /Tasks awaiting a reminder decision[\s\S]*name: action reminder/);
-    assert.doesNotMatch(context, /heads-up reminder|queued-heads-up/);
-    assert.match(context, /Proactive silence: ON/);
-    assert.match(context, /currentInterval: 2 days unansweredStreak: 1/);
-    const {SILENCE_NOTE} = await import('../tools.silence.ts');
-    assert.ok(context.includes(SILENCE_NOTE));
-    const fixture = scriptedProvider([textTurn('хорошо')]);
-    await AIService.streamAIResponse({userId, userMessage: '', systemPrompt: context, bot: fakeBot().bot,
-        provider: fixture.provider, model: 'fixture', addUserToHistory: false, addAssistantToHistory: false});
-    assert.ok(fixture.requests[0].systemPrompt?.includes(SILENCE_NOTE));
+    const originalBackoff = process.env.ROUTINE_BACKOFF;
+    process.env.ROUTINE_BACKOFF = 'on';
+    try {
+        const {userId, id} = await task({status: 'needs_replanning', name: 'action reminder'});
+        await addUserTask(userId, {
+            ...(await getTask(userId, id))!, id: 'queued-heads-up', name: 'heads-up reminder', requiresAction: false,
+        });
+        const source = ts.createSourceFile('index.ts', await readFile(new URL('../index.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
+        const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'getCurrentInfo');
+        assert.ok(declaration);
+        const code = ts.transpileModule(declaration.getText(source), {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText;
+        const store = await import('../userStore.ts');
+        const {fireDueRoutine, routineBaseInterval} = await import('../routineSchedule.ts');
+        const routine = {id: 'context-routine', name: 'Проверка', cron: '0 9 * * *', defaultAnnoyance: 'low' as const,
+            requiresAction: false, isActive: true, stats: {completed: 0, failed: 0}, createdAt: NOW};
+        await store.addUserRoutine(userId, routine);
+        const fired = fireDueRoutine(userId, routine, new Date('2026-11-05T08:00:00Z'))!;
+        await settleRemindedTask(userId, fired.id, new Date('2026-11-05T08:00:00Z'));
+        fireDueRoutine(userId, routine, new Date('2026-11-06T08:00:00Z'));
+        store.setProactiveSilence(userId, true, 'test');
+        const getCurrentInfo = vm.runInNewContext(`${code}\ngetCurrentInfo`, {
+            console, getUser: store.getUser, getAllRoutines: store.getAllRoutines, getAllTasks: store.getAllTasks,
+            proactiveSilence: store.proactiveSilence,
+            routineBaseInterval,
+            SILENCE_NOTE: (await import('../tools.silence.ts')).SILENCE_NOTE,
+            getTodayStats: async () => [], getAllUserMemoryRecords: async () => ({}),
+            stripSystemTags: (text: string) => text, formatMemoryBlock: () => '',
+            formatDateHuman: (date: Date) => date.toISOString(), formatDateWithOffset: (date: Date) => date.toISOString(),
+        });
+        const context = await getCurrentInfo(userId);
+        assert.match(context, /Tasks awaiting a reminder decision[\s\S]*name: action reminder/);
+        assert.doesNotMatch(context, /heads-up reminder|queued-heads-up/);
+        assert.match(context, /Proactive silence: ON/);
+        assert.match(context, /currentInterval: 2 days unansweredStreak: 1/);
+        const {SILENCE_NOTE} = await import('../tools.silence.ts');
+        assert.ok(context.includes(SILENCE_NOTE));
+        const fixture = scriptedProvider([textTurn('хорошо')]);
+        await AIService.streamAIResponse({userId, userMessage: '', systemPrompt: context, bot: fakeBot().bot,
+            provider: fixture.provider, model: 'fixture', addUserToHistory: false, addAssistantToHistory: false});
+        assert.ok(fixture.requests[0].systemPrompt?.includes(SILENCE_NOTE));
+        delete process.env.ROUTINE_BACKOFF;
+        assert.match(await getCurrentInfo(userId), /currentInterval: every cron slot/);
+    } finally {
+        if (originalBackoff === undefined) delete process.env.ROUTINE_BACKOFF;
+        else process.env.ROUTINE_BACKOFF = originalBackoff;
+    }
 });

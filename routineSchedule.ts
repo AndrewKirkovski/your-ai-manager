@@ -9,8 +9,9 @@ import { textify } from './telegramFormat';
 const TZ = 'Europe/Warsaw';
 const WEEK_MS = 7 * 86400000;
 
-/** Average spacing of slots in the next seven local calendar days. */
+/** Base spacing for enabled backoff over the next seven local calendar days. */
 export function routineBaseInterval(cron: string, slot: Date): number | null {
+    if (process.env.ROUTINE_BACKOFF !== 'on') return null;
     const start = DateTime.fromJSDate(slot, { zone: TZ });
     const end = start.plus({ days: 7 });
     const iterator = CronExpressionParser.parse(cron, { tz: TZ, currentDate: slot });

@@ -1,5 +1,8 @@
-import test from 'node:test';
+import test, { beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+import ts from 'typescript';
 import { DateTime } from 'luxon';
 import { CronExpressionParser } from 'cron-parser';
 import { blankUser } from './ai-fixture.ts';
@@ -11,6 +14,12 @@ const { settleRemindedTask } = await import('../tools.tasks.ts');
 let next = 21000;
 const TZ = 'Europe/Warsaw';
 const local = (iso: string) => DateTime.fromISO(iso, { zone: TZ }).toJSDate();
+const originalBackoff = process.env.ROUTINE_BACKOFF;
+beforeEach(() => { process.env.ROUTINE_BACKOFF = 'on'; });
+afterEach(() => {
+    if (originalBackoff === undefined) delete process.env.ROUTINE_BACKOFF;
+    else process.env.ROUTINE_BACKOFF = originalBackoff;
+});
 
 test('high-frequency unrestricted cron uses its parsed slot count', () => {
     assert.equal(routineBaseInterval('* * * * *', local('2026-11-01T09:00')), 60000);
@@ -25,6 +34,82 @@ async function setup(cron = '0 9 * * *') {
     await store.addUserRoutine(userId, routine);
     return { userId, routine };
 }
+
+for (const setting of [undefined, 'off', '', 'ON', 'true', '1', 'on ']) {
+    test(`daily unanswered routines fire every day with ROUTINE_BACKOFF=${String(setting)}`, async () => {
+        if (setting === undefined) delete process.env.ROUTINE_BACKOFF;
+        else process.env.ROUTINE_BACKOFF = setting;
+        const { userId, routine } = await setup();
+        for (let day = 0; day < 7; day++) {
+            const slot = DateTime.fromJSDate(local('2026-11-01T09:00'), { zone: TZ }).plus({ days: day }).toJSDate();
+            const task = fireDueRoutine(userId, routine, slot);
+            assert.ok(task, `day ${day}`);
+            store.noteRoutineTaskDelivered(userId, task.id, slot);
+            assert.equal(fireDueRoutine(userId, routine, slot), null);
+            const state = (await store.getRoutine(userId, routine.id))!;
+            assert.equal(state.unansweredStreak, 0);
+            assert.equal(state.backoffUntil, undefined);
+            assert.equal(state.lastDeliveredAt?.getTime(), slot.getTime());
+            const tasks = await store.getAllTasks(userId);
+            assert.equal(tasks.length, day + 1);
+            assert.equal(tasks.filter(t => t.status === 'pending').length, 1);
+            for (const old of tasks.filter(t => t.id !== task.id)) {
+                assert.equal(old.status, 'cancelled');
+                assert.equal(old.closedReason, 'superseded');
+            }
+        }
+    });
+}
+
+test('enabling backoff counts the last unanswered delivery from disabled slots', async () => {
+    delete process.env.ROUTINE_BACKOFF;
+    const { userId, routine } = await setup();
+    const fires: number[] = [];
+    for (let day = 0; day <= 8; day++) {
+        if (day === 3) process.env.ROUTINE_BACKOFF = 'on';
+        const slot = DateTime.fromJSDate(local('2026-11-01T09:00'), { zone: TZ }).plus({ days: day }).toJSDate();
+        const task = fireDueRoutine(userId, routine, slot);
+        if (task) { fires.push(day); await settleRemindedTask(userId, task.id, slot, 'delivered'); }
+        if (day === 3) {
+            assert.equal(task, null);
+            const state = (await store.getRoutine(userId, routine.id))!;
+            assert.equal(state.unansweredStreak, 1);
+            assert.equal(state.lastDeliveredAt, undefined);
+            assert.equal(state.backoffUntil?.getTime(), local('2026-11-05T09:00').getTime());
+        }
+    }
+    assert.deepEqual(fires, [0, 1, 2, 4, 8]);
+    assert.equal((await store.getRoutine(userId, routine.id))?.unansweredStreak, 2);
+});
+
+test('disabling backoff ignores saved backoff and shows every cron slot in chat context', async () => {
+    const { userId, routine } = await setup();
+    const first = local('2026-11-01T09:00');
+    const task = fireDueRoutine(userId, routine, first)!;
+    await settleRemindedTask(userId, task.id, first, 'delivered');
+    assert.equal(fireDueRoutine(userId, routine, local('2026-11-02T09:00')), null);
+    const second = fireDueRoutine(userId, routine, local('2026-11-03T09:00'))!;
+    await settleRemindedTask(userId, second.id, local('2026-11-03T09:00'), 'delivered');
+    assert.equal(fireDueRoutine(userId, routine, local('2026-11-04T09:00')), null);
+    assert.equal((await store.getRoutine(userId, routine.id))?.backoffUntil?.getTime(), local('2026-11-07T09:00').getTime());
+    delete process.env.ROUTINE_BACKOFF;
+    const source = ts.createSourceFile('index.ts', await readFile(new URL('../index.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
+    const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'getCurrentInfo');
+    assert.ok(declaration);
+    const code = ts.transpileModule(declaration.getText(source), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+    const getCurrentInfo = vm.runInNewContext(`${code}\ngetCurrentInfo`, {
+        console, getUser: store.getUser, getAllRoutines: store.getAllRoutines, getAllTasks: store.getAllTasks,
+        proactiveSilence: store.proactiveSilence, routineBaseInterval,
+        getTodayStats: async () => [], getAllUserMemoryRecords: async () => ({}),
+        stripSystemTags: (text: string) => text, formatMemoryBlock: () => '',
+        formatDateHuman: (date: Date) => date.toISOString(), formatDateWithOffset: (date: Date) => date.toISOString(),
+    });
+    assert.match(await getCurrentInfo(userId), /currentInterval: every cron slot/);
+    const next = fireDueRoutine(userId, routine, local('2026-11-04T09:01'));
+    assert.equal(next, null); // The disabled setting does not create off-schedule slots.
+    assert.ok(fireDueRoutine(userId, routine, local('2026-11-05T09:00')));
+    assert.equal((await store.getRoutine(userId, routine.id))?.unansweredStreak, 2);
+});
 
 test('daily unanswered fires wait 2, 4, 7, 7 days', async () => {
     const { userId, routine } = await setup();
